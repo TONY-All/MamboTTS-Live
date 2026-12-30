@@ -9,6 +9,12 @@ namespace MamboTTS.Infrastructure.Updates;
 
 public sealed record DownloadProgress(double Percent, string StatusText);
 
+public enum RuntimeMirrorMode
+{
+    ChinaTunaFirst = 0,
+    GlobalPyPiFirst = 1
+}
+
 public static class ResourceDownloaderService
 {
     public const string ModelScopeManifestUrl =
@@ -19,6 +25,9 @@ public static class ResourceDownloaderService
 
     public const string HuggingFaceManifestUrl =
         "https://huggingface.co/tony-all/MamboTTS-Live-Models/resolve/main/resource_manifest.json";
+
+    private const int DefaultThreads = 4;
+    private const long MinMultiThreadBytes = 8 * 1024 * 1024; // 8 MB
 
     private static readonly (string Package, string? PinnedVersion)[] OfficialRuntimeWheels =
     {
@@ -54,8 +63,8 @@ public static class ResourceDownloaderService
     }
 
     /// <summary>
-    /// Resumable multi-mirror HTTP download with .part temp file, speed reporting, and SHA-256 verification.
-    /// Keeps .part intact on transient network errors or user cancellation so next run resumes cleanly.
+    /// Multi-mirror resumable download with automatic 4-thread segmented acceleration when server supports Range.
+    /// Preserves .part / .part.{i} files on cancel or transient errors so next run resumes cleanly.
     /// </summary>
     public static async Task DownloadFileWithResumeAsync(
         IReadOnlyList<string> mirrorUrls,
@@ -63,12 +72,13 @@ public static class ResourceDownloaderService
         string? expectedSha256,
         string label,
         IProgress<DownloadProgress>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int threads = DefaultThreads)
     {
         if (mirrorUrls.Count == 0) throw new ArgumentException("At least one download URL is required.", nameof(mirrorUrls));
         Directory.CreateDirectory(Path.GetDirectoryName(partPath)!);
 
-        // If .part already exists and matches expected SHA-256, skip network completely!
+        // If merged .part already exists and matches expected SHA-256, skip network completely!
         if (!string.IsNullOrWhiteSpace(expectedSha256) && File.Exists(partPath))
         {
             progress?.Report(new DownloadProgress(100, $"[{label}] 检测到已有缓存，正在校验 SHA-256..."));
@@ -81,7 +91,12 @@ public static class ResourceDownloaderService
         }
 
         Exception? lastErr = null;
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
+        using var handler = new SocketsHttpHandler
+        {
+            MaxConnectionsPerServer = Math.Max(8, threads * 2),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10)
+        };
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(30) };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("MamboTTS-Live/1.0");
 
         for (int idx = 0; idx < mirrorUrls.Count; idx++)
@@ -91,70 +106,16 @@ public static class ResourceDownloaderService
             string host = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : url;
             try
             {
-                long existingLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
-                using var req = new HttpRequestMessage(HttpMethod.Get, url);
-                if (existingLen > 0)
+                progress?.Report(new DownloadProgress(0, $"[{label}] 正在探测 {host}（线路 {idx + 1}/{mirrorUrls.Count}）..."));
+                var (supportsRange, totalBytes) = await ProbeRangeSupportAsync(http, url, ct).ConfigureAwait(false);
+
+                if (threads > 1 && supportsRange && totalBytes >= MinMultiThreadBytes)
                 {
-                    req.Headers.Range = new RangeHeaderValue(existingLen, null);
+                    await DownloadSegmentedAsync(http, url, host, partPath, totalBytes, threads, label, progress, ct).ConfigureAwait(false);
                 }
-
-                progress?.Report(new DownloadProgress(0, $"[{label}] 正在连接 {host}（镜像 {idx + 1}/{mirrorUrls.Count}）..."));
-                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-
-                // If server says 416 (range beyond EOF), file may already be complete or stale -> check SHA or reset
-                if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && existingLen > 0)
+                else
                 {
-                    if (!string.IsNullOrWhiteSpace(expectedSha256))
-                    {
-                        string sha = await ComputeSha256Async(partPath, ct).ConfigureAwait(false);
-                        if (sha.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
-                            return;
-                    }
-                    File.Delete(partPath);
-                    existingLen = 0;
-                    idx--; // retry same mirror from 0
-                    continue;
-                }
-
-                resp.EnsureSuccessStatusCode();
-
-                bool append = resp.StatusCode == HttpStatusCode.PartialContent && existingLen > 0;
-                long total = -1;
-                if (append && resp.Content.Headers.ContentRange?.Length is long crLen)
-                {
-                    total = crLen;
-                }
-                else if (resp.Content.Headers.ContentLength is long cl)
-                {
-                    total = append ? existingLen + cl : cl;
-                }
-
-                long written = append ? existingLen : 0;
-                var fileMode = append ? FileMode.Append : FileMode.Create;
-
-                await using (var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-                await using (var dst = new FileStream(partPath, fileMode, FileAccess.Write, FileShare.None, 81920, useAsync: true))
-                {
-                    var buf = new byte[81920];
-                    var sw = Stopwatch.StartNew();
-                    long bytesSinceTick = 0;
-                    double speedMb = 0;
-                    int n;
-                    while ((n = await src.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
-                    {
-                        await dst.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
-                        written += n;
-                        bytesSinceTick += n;
-
-                        if (sw.ElapsedMilliseconds >= 250)
-                        {
-                            speedMb = (bytesSinceTick / 1048576.0) / Math.Max(0.05, sw.Elapsed.TotalSeconds);
-                            bytesSinceTick = 0;
-                            sw.Restart();
-                            ReportProgress(progress, label, host, written, total, speedMb);
-                        }
-                    }
-                    ReportProgress(progress, label, host, written, total, speedMb);
+                    await DownloadSingleStreamAsync(http, url, host, partPath, expectedSha256, label, progress, ct).ConfigureAwait(false);
                 }
 
                 if (!string.IsNullOrWhiteSpace(expectedSha256))
@@ -167,11 +128,11 @@ public static class ResourceDownloaderService
                         throw new InvalidDataException($"[{label}] SHA-256 校验失败：期望 {expectedSha256}，实际 {actual}");
                     }
                 }
-                return; // success!
+                return;
             }
             catch (OperationCanceledException)
             {
-                throw; // preserve .part for future resume
+                throw; // preserve .part / .part.{i} for future resume
             }
             catch (Exception ex)
             {
@@ -183,18 +144,226 @@ public static class ResourceDownloaderService
         throw new IOException($"[{label}] 所有下载镜像均失败：{lastErr?.Message}", lastErr);
     }
 
-    private static void ReportProgress(IProgress<DownloadProgress>? progress, string label, string host, long written, long total, double speedMb)
+    private static async Task<(bool SupportsRange, long TotalBytes)> ProbeRangeSupportAsync(
+        HttpClient http, string url, CancellationToken ct)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.Range = new RangeHeaderValue(0, 0);
+            using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (resp.StatusCode == HttpStatusCode.PartialContent && resp.Content.Headers.ContentRange?.Length is long total && total > 0)
+            {
+                return (true, total);
+            }
+            if (resp.IsSuccessStatusCode && resp.Content.Headers.ContentLength is long cl && cl > 0)
+            {
+                bool acceptRanges = resp.Headers.AcceptRanges.Any(r => r.Equals("bytes", StringComparison.OrdinalIgnoreCase));
+                return (acceptRanges, cl);
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { /* fallback to single stream */ }
+        return (false, -1);
+    }
+
+    private static async Task DownloadSegmentedAsync(
+        HttpClient http,
+        string url,
+        string host,
+        string partPath,
+        long totalBytes,
+        int threads,
+        string label,
+        IProgress<DownloadProgress>? progress,
+        CancellationToken ct)
+    {
+        long chunkSize = (totalBytes + threads - 1) / threads;
+        var segPaths = new string[threads];
+        var segDone = new long[threads];
+
+        for (int i = 0; i < threads; i++)
+        {
+            segPaths[i] = $"{partPath}.seg{i}";
+            if (File.Exists(segPaths[i]))
+            {
+                long existing = new FileInfo(segPaths[i]).Length;
+                long segStart = i * chunkSize;
+                long segEnd = Math.Min(totalBytes - 1, segStart + chunkSize - 1);
+                long segExpected = Math.Max(0, segEnd - segStart + 1);
+                if (existing > segExpected)
+                {
+                    File.Delete(segPaths[i]);
+                    existing = 0;
+                }
+                segDone[i] = existing;
+            }
+        }
+
+        long totalWritten = segDone.Sum();
+        long bytesSinceTick = 0;
+        var speedSw = Stopwatch.StartNew();
+        object progressLock = new();
+
+        void AddBytes(int delta)
+        {
+            long curTotal = Interlocked.Add(ref totalWritten, delta);
+            Interlocked.Add(ref bytesSinceTick, delta);
+            if (progress == null) return;
+            if (Monitor.TryEnter(progressLock))
+            {
+                try
+                {
+                    if (speedSw.ElapsedMilliseconds >= 250)
+                    {
+                        long periodBytes = Interlocked.Exchange(ref bytesSinceTick, 0);
+                        double speedMb = (periodBytes / 1048576.0) / Math.Max(0.05, speedSw.Elapsed.TotalSeconds);
+                        speedSw.Restart();
+                        ReportProgress(progress, label, host, curTotal, totalBytes, speedMb, threads);
+                    }
+                }
+                finally { Monitor.Exit(progressLock); }
+            }
+        }
+
+        var tasks = new Task[threads];
+        for (int i = 0; i < threads; i++)
+        {
+            int segIndex = i;
+            long segStart = segIndex * chunkSize;
+            long segEnd = Math.Min(totalBytes - 1, segStart + chunkSize - 1);
+            if (segStart > segEnd)
+            {
+                tasks[segIndex] = Task.CompletedTask;
+                continue;
+            }
+
+            tasks[segIndex] = Task.Run(async () =>
+            {
+                string segPath = segPaths[segIndex];
+                long segExpected = segEnd - segStart + 1;
+                long offset = segDone[segIndex];
+                if (offset >= segExpected) return;
+
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.Range = new RangeHeaderValue(segStart + offset, segEnd);
+                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if (resp.StatusCode != HttpStatusCode.PartialContent)
+                {
+                    throw new HttpRequestException($"分片 {segIndex + 1} 未返回 206 Partial Content（实际 {(int)resp.StatusCode}）");
+                }
+
+                await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                await using var dst = new FileStream(segPath, offset > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                var buf = new byte[81920];
+                int n;
+                while ((n = await src.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+                {
+                    await dst.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
+                    AddBytes(n);
+                }
+            }, ct);
+        }
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+        ReportProgress(progress, label, host, totalBytes, totalBytes, 0, threads);
+
+        // Merge segments cleanly into partPath
+        progress?.Report(new DownloadProgress(100, $"[{label}] 正在合并 {threads} 个并发分片..."));
+        await using (var finalStream = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 131072, useAsync: true))
+        {
+            var buf = new byte[131072];
+            for (int i = 0; i < threads; i++)
+            {
+                if (!File.Exists(segPaths[i])) continue;
+                await using var segStream = new FileStream(segPaths[i], FileMode.Open, FileAccess.Read, FileShare.Read, 131072, useAsync: true);
+                int n;
+                while ((n = await segStream.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+                {
+                    await finalStream.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
+                }
+            }
+        }
+        for (int i = 0; i < threads; i++)
+        {
+            try { if (File.Exists(segPaths[i])) File.Delete(segPaths[i]); } catch { }
+        }
+    }
+
+    private static async Task DownloadSingleStreamAsync(
+        HttpClient http,
+        string url,
+        string host,
+        string partPath,
+        string? expectedSha256,
+        string label,
+        IProgress<DownloadProgress>? progress,
+        CancellationToken ct)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            long existingLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            if (existingLen > 0) req.Headers.Range = new RangeHeaderValue(existingLen, null);
+
+            using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && existingLen > 0)
+            {
+                if (!string.IsNullOrWhiteSpace(expectedSha256))
+                {
+                    string sha = await ComputeSha256Async(partPath, ct).ConfigureAwait(false);
+                    if (sha.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase)) return;
+                }
+                File.Delete(partPath);
+                continue;
+            }
+            resp.EnsureSuccessStatusCode();
+
+            bool append = resp.StatusCode == HttpStatusCode.PartialContent && existingLen > 0;
+            long total = -1;
+            if (append && resp.Content.Headers.ContentRange?.Length is long crLen) total = crLen;
+            else if (resp.Content.Headers.ContentLength is long cl) total = append ? existingLen + cl : cl;
+
+            long written = append ? existingLen : 0;
+            await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            await using var dst = new FileStream(partPath, append ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+            var buf = new byte[81920];
+            var sw = Stopwatch.StartNew();
+            long bytesSinceTick = 0;
+            double speedMb = 0;
+            int n;
+            while ((n = await src.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+            {
+                await dst.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
+                written += n;
+                bytesSinceTick += n;
+                if (sw.ElapsedMilliseconds >= 250)
+                {
+                    speedMb = (bytesSinceTick / 1048576.0) / Math.Max(0.05, sw.Elapsed.TotalSeconds);
+                    bytesSinceTick = 0;
+                    sw.Restart();
+                    ReportProgress(progress, label, host, written, total, speedMb, 1);
+                }
+            }
+            ReportProgress(progress, label, host, written, total, speedMb, 1);
+            return;
+        }
+    }
+
+    private static void ReportProgress(
+        IProgress<DownloadProgress>? progress, string label, string host, long written, long total, double speedMb, int threads)
     {
         if (progress == null) return;
         string spd = speedMb > 0.01 ? $" · {speedMb:F1} MB/s" : "";
+        string th = threads > 1 ? $" · {threads} 线程" : "";
         if (total > 0)
         {
             double pct = Math.Clamp(written * 100.0 / total, 0, 100);
-            progress.Report(new DownloadProgress(pct, $"[{label}] {written / 1048576.0:F1} / {total / 1048576.0:F1} MB ({pct:F0}%){spd} · {host}"));
+            progress.Report(new DownloadProgress(pct, $"[{label}] {written / 1048576.0:F1} / {total / 1048576.0:F1} MB ({pct:F0}%){spd}{th} · {host}"));
         }
         else
         {
-            progress.Report(new DownloadProgress(0, $"[{label}] 已下载 {written / 1048576.0:F1} MB{spd} · {host}"));
+            progress.Report(new DownloadProgress(0, $"[{label}] 已下载 {written / 1048576.0:F1} MB{spd}{th} · {host}"));
         }
     }
 
@@ -227,10 +396,6 @@ public static class ResourceDownloaderService
         await DownloadAndExtractZipAsync(new[] { zipUrl }, expectedSha256, targetDir, "资源包", "package.zip", progress, ct).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Downloads missing resources from a Phase-1 split or legacy resource_manifest.json,
-    /// and automatically fetches official ORT 1.19.2 GPU + NVIDIA CUDA 12 / cuDNN 9 DLLs from PyPI mirrors when runtime is needed.
-    /// </summary>
     public static async Task DownloadFromManifestAsync(
         string manifestUrl,
         string voiceModelTargetDir,
@@ -238,7 +403,8 @@ public static class ResourceDownloaderService
         bool needModel,
         bool needRuntime,
         IProgress<DownloadProgress>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        RuntimeMirrorMode runtimeMirrorMode = RuntimeMirrorMode.ChinaTunaFirst)
     {
         double freeGb = GetAvailableDiskSpaceGb(voiceModelTargetDir);
         if (freeGb >= 0 && freeGb < 4.5 && (needModel || needRuntime))
@@ -252,7 +418,6 @@ public static class ResourceDownloaderService
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
-            // Phase-1 split layout: shared_base -> sibling ../../shared-v4 (or <modelsRoot>/shared-v4)
             if (root.TryGetProperty("shared_base", out var sb))
             {
                 string sharedDir = ResolveSharedDirForVoice(voiceModelTargetDir);
@@ -287,19 +452,18 @@ public static class ResourceDownloaderService
 
         if (needRuntime)
         {
-            await DownloadOfficialRuntimeFromPyPiAsync(runtimeTargetDir, progress, ct).ConfigureAwait(false);
+            await DownloadOfficialRuntimeFromPyPiAsync(runtimeTargetDir, runtimeMirrorMode, progress, ct).ConfigureAwait(false);
         }
 
         progress?.Report(new DownloadProgress(100, "全部缺失资源已下载并校验完成！"));
     }
 
     /// <summary>
-    /// Automatically downloads official ORT 1.19.2 GPU + NVIDIA CUDA 12 / cuDNN 9 Windows wheels
-    /// (Tsinghua PyPI mirror first, official files.pythonhosted.org fallback), verifies SHA-256,
-    /// and extracts all *.dll files flat into runtimeTargetDir. Zero self-hosting required!
+    /// Downloads official ORT 1.19.2 GPU + NVIDIA CUDA 12 / cuDNN 9 Windows wheels with selectable CN (TUNA) or Global (PyPI) mirror priority.
     /// </summary>
     public static async Task DownloadOfficialRuntimeFromPyPiAsync(
         string runtimeTargetDir,
+        RuntimeMirrorMode mirrorMode = RuntimeMirrorMode.ChinaTunaFirst,
         IProgress<DownloadProgress>? progress = null,
         CancellationToken ct = default)
     {
@@ -315,12 +479,21 @@ public static class ResourceDownloaderService
             progress?.Report(new DownloadProgress(0, $"[{label}] 正在查询官方 PyPI 元数据..."));
 
             var (filename, officialUrl, sha256) = await ResolveWindowsWheelFromPyPiAsync(http, pkg, pinned, ct).ConfigureAwait(false);
+            string? tunaUrl = officialUrl.StartsWith("https://files.pythonhosted.org/packages/", StringComparison.OrdinalIgnoreCase)
+                ? "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/" + officialUrl["https://files.pythonhosted.org/packages/".Length..]
+                : null;
+
             var mirrors = new List<string>();
-            if (officialUrl.StartsWith("https://files.pythonhosted.org/packages/", StringComparison.OrdinalIgnoreCase))
+            if (mirrorMode == RuntimeMirrorMode.ChinaTunaFirst)
             {
-                mirrors.Add("https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/" + officialUrl["https://files.pythonhosted.org/packages/".Length..]);
+                if (tunaUrl != null) mirrors.Add(tunaUrl);
+                mirrors.Add(officialUrl);
             }
-            mirrors.Add(officialUrl);
+            else
+            {
+                mirrors.Add(officialUrl);
+                if (tunaUrl != null) mirrors.Add(tunaUrl);
+            }
 
             string partPath = Path.Combine(runtimeTargetDir, filename + ".part");
             await DownloadFileWithResumeAsync(mirrors, partPath, sha256, label, progress, ct).ConfigureAwait(false);

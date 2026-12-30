@@ -11,12 +11,14 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.System;
+using Windows.UI;
 using Windows.UI.Core;
 
 namespace MamboTTS.App;
@@ -189,12 +191,21 @@ public sealed partial class MainWindow : Window
         double freeGb = ResourceDownloaderService.GetAvailableDiskSpaceGb(SetupModelDirBox.Text);
         SetupDiskInfoText.Text = freeGb >= 0 ? $"目标盘可用 {freeGb:F1} GB" : "";
 
+        var okBrush = new SolidColorBrush(Color.FromArgb(255, 76, 195, 138));
+        var warnBrush = new SolidColorBrush(Color.FromArgb(255, 248, 113, 113));
+
         SetupModelStatusText.Text = _resCheck.ModelPackReady ? "✓ 已就绪" : "✗ 缺失模型文件";
+        SetupModelStatusText.Foreground = _resCheck.ModelPackReady ? okBrush : warnBrush;
+        SetupModelStatusText.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+
         SetupRuntimeStatusText.Text = _resCheck.RuntimeReady ? "✓ 已就绪" : "✗ 未检测到 onnxruntime.dll";
+        SetupRuntimeStatusText.Foreground = _resCheck.RuntimeReady ? okBrush : warnBrush;
+        SetupRuntimeStatusText.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
 
         if (!_resCheck.IsReady)
         {
             SetupMissingText.Text = "检测到资源未就绪：" + string.Join("；", _resCheck.MissingItems);
+            SetupMissingText.Foreground = warnBrush;
             SetupBackBtn.Visibility = Visibility.Collapsed;
             SetupSaveBtn.Content = "保存路径并重新检测";
             if (autoShowIfMissing) ShowSetupPage(true);
@@ -202,6 +213,7 @@ public sealed partial class MainWindow : Window
         else
         {
             SetupMissingText.Text = "✓ 模型包与 CUDA 运行库均已就绪，可直接进入主界面。";
+            SetupMissingText.Foreground = okBrush;
             SetupBackBtn.Visibility = Visibility.Visible;
             SetupSaveBtn.Content = "保存并进入主界面";
         }
@@ -290,6 +302,15 @@ public sealed partial class MainWindow : Window
         SetupDownloadProgress.Visibility = Visibility.Visible;
         SetupDownloadStatus.Visibility = Visibility.Visible;
 
+        var rtMode = (SetupRuntimeMirrorCombo.SelectedItem is ComboBoxItem rtItem && rtItem.Tag as string == "global")
+            ? RuntimeMirrorMode.GlobalPyPiFirst
+            : RuntimeMirrorMode.ChinaTunaFirst;
+
+        var okBrush = new SolidColorBrush(Color.FromArgb(255, 76, 195, 138));
+        var errBrush = new SolidColorBrush(Color.FromArgb(255, 248, 113, 113));
+        var infoBrush = new SolidColorBrush(Color.FromArgb(255, 96, 178, 255));
+        SetupDownloadStatus.Foreground = infoBrush;
+
         var prog = new Progress<DownloadProgress>(p =>
         {
             SetupDownloadProgress.Value = p.Percent;
@@ -297,21 +318,24 @@ public sealed partial class MainWindow : Window
         });
         try
         {
-            await ResourceDownloaderService.DownloadFromManifestAsync(url, modelDir, rtDir, needModel, needRuntime, prog, _downloadCts.Token);
+            await ResourceDownloaderService.DownloadFromManifestAsync(url, modelDir, rtDir, needModel, needRuntime, prog, _downloadCts.Token, rtMode);
             SetupModelDirBox.Text = modelDir;
             SetupRuntimeDirBox.Text = rtDir;
             _resCheck = AppPaths.ValidateResources(_settings);
             RefreshSetupWizardUi(autoShowIfMissing: false);
+            SetupDownloadStatus.Foreground = _resCheck.IsReady ? okBrush : errBrush;
             SetupDownloadStatus.Text = _resCheck.IsReady
                 ? "✓ 下载、SHA-256 校验与解压全部完成！点击「保存并进入主界面」即可开始使用。"
-                : "下载已完成，请点击「保存路径并重新检测」。";
+                : "下载已完成，但仍有文件缺失，请点击「保存路径并重新检测」。";
         }
         catch (OperationCanceledException)
         {
-            SetupDownloadStatus.Text = "已取消下载（已保留 .part 断点文件，下次点击可续传）。";
+            SetupDownloadStatus.Foreground = new SolidColorBrush(Color.FromArgb(255, 245, 158, 11));
+            SetupDownloadStatus.Text = "已取消下载（已保留 .part 断点缓存，下次点击可续传）。";
         }
         catch (Exception ex)
         {
+            SetupDownloadStatus.Foreground = errBrush;
             SetupDownloadStatus.Text = $"下载失败：{ex.Message}";
         }
         finally

@@ -606,7 +606,7 @@
 
           <!-- Card 2: Online Manifest Download (Built-in ModelScope / HF-Mirror / HF + Auto PyPI CUDA Runtime) -->
           <Border CornerRadius="8" Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
-            <StackPanel Spacing="10">
+            <StackPanel Spacing="12">
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*" />
@@ -614,31 +614,49 @@
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                   <TextBlock Text="2 · 一键在线下载" FontSize="15" FontWeight="SemiBold" />
-                  <TextBlock Text="支持断点续传 · 多源自动回退 · SHA-256 校验" FontSize="12" Opacity="0.68" VerticalAlignment="Center" />
+                  <TextBlock Text="4 线程并发 · 断点续传 · 自动回退 · SHA-256 校验" FontSize="12" Opacity="0.68" VerticalAlignment="Center" />
                 </StackPanel>
                 <TextBlock x:Name="SetupDiskInfoText" Grid.Column="1" Text="" FontSize="12" Opacity="0.72" VerticalAlignment="Center" />
               </Grid>
-              <TextBlock Text="已内置官方模型源（约 1.92 GB）并支持自动从清华 PyPI 镜像拉取 ORT 1.19.2 + CUDA 12 运行库；若本机目录已就绪，直接点击下方「保存并进入主界面」即可。"
-                         FontSize="12" Opacity="0.72" TextWrapping="Wrap" />
+
+              <!-- Model Mirror Row -->
               <Grid ColumnSpacing="8">
                 <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="84" />
+                  <ColumnDefinition Width="220" />
                   <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="Auto" />
-                  <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <ComboBox x:Name="SetupMirrorCombo" Grid.Column="0" SelectedIndex="0" SelectionChanged="SetupMirrorCombo_SelectionChanged" MinWidth="185">
+                <TextBlock Grid.Column="0" Text="模型下载源" FontSize="13" VerticalAlignment="Center" Opacity="0.86" />
+                <ComboBox x:Name="SetupMirrorCombo" Grid.Column="1" SelectedIndex="0" SelectionChanged="SetupMirrorCombo_SelectionChanged" HorizontalAlignment="Stretch">
                   <ComboBoxItem Content="ModelScope 国内（推荐）" Tag="ms" />
                   <ComboBoxItem Content="HF-Mirror 国内镜像" Tag="hfm" />
                   <ComboBoxItem Content="Hugging Face 官方" Tag="hf" />
                   <ComboBoxItem Content="自定义清单 URL" Tag="custom" />
                 </ComboBox>
-                <TextBox x:Name="SetupManifestUrlBox" Grid.Column="1" PlaceholderText="resource_manifest.json 链接" />
-                <Button x:Name="SetupDownloadBtn" Grid.Column="2" Content="下载缺失资源" Click="SetupDownloadBtn_Click" />
-                <Button x:Name="SetupCancelDownloadBtn" Grid.Column="3" Content="取消" Visibility="Collapsed" Click="SetupCancelDownloadBtn_Click" />
+                <TextBox x:Name="SetupManifestUrlBox" Grid.Column="2" PlaceholderText="resource_manifest.json 链接" />
               </Grid>
+
+              <!-- Runtime Mirror Row + Action Buttons -->
+              <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="84" />
+                  <ColumnDefinition Width="220" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="运行库源" FontSize="13" VerticalAlignment="Center" Opacity="0.86" />
+                <ComboBox x:Name="SetupRuntimeMirrorCombo" Grid.Column="1" SelectedIndex="0" HorizontalAlignment="Stretch">
+                  <ComboBoxItem Content="国内 · 清华 PyPI（推荐）" Tag="cn" />
+                  <ComboBoxItem Content="国外 · PyPI 官方直连" Tag="global" />
+                </ComboBox>
+                <TextBlock Grid.Column="2" Text="自动拉取 ORT 1.19.2 GPU + CUDA 12 / cuDNN 9 DLL" FontSize="12" Opacity="0.65" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                <Button x:Name="SetupDownloadBtn" Grid.Column="3" Content="下载缺失资源" Click="SetupDownloadBtn_Click" />
+                <Button x:Name="SetupCancelDownloadBtn" Grid.Column="4" Content="取消" Visibility="Collapsed" Click="SetupCancelDownloadBtn_Click" />
+              </Grid>
+
               <ProgressBar x:Name="SetupDownloadProgress" Minimum="0" Maximum="100" Value="0" Visibility="Collapsed" />
-              <TextBlock x:Name="SetupDownloadStatus" FontSize="12" Opacity="0.78" Visibility="Collapsed" TextWrapping="Wrap" />
+              <TextBlock x:Name="SetupDownloadStatus" FontSize="12" Visibility="Collapsed" TextWrapping="Wrap" />
             </StackPanel>
           </Border>
 
