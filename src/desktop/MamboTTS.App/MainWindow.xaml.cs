@@ -79,8 +79,9 @@ public sealed partial class MainWindow : Window
             PackDir = _resCheck.ResolvedModelDir,
             OrtDllPath = _resCheck.ResolvedOrtDllPath,
             ExtraDllDir = _resCheck.ResolvedExtraDllDir,
-            UseCuda = true,
-            SampleSteps = _settings.SampleSteps is 8 or 16 or 32 ? _settings.SampleSteps : 16
+            UseCuda = _settings.ExecutionDevice != ExecutionDeviceMode.Cpu,
+            SampleSteps = _settings.SampleSteps is 8 or 16 or 32 ? _settings.SampleSteps : 16,
+            CpuThreads = _settings.CpuThreads
         });
 
         _coord = new PlaybackQueueCoordinator(_client, _player, _sqlite, _sqlite, () => _settings);
@@ -461,6 +462,16 @@ public sealed partial class MainWindow : Window
         var rtMode = (SetupRuntimeMirrorCombo.SelectedItem is ComboBoxItem rtItem && rtItem.Tag as string == "global")
             ? RuntimeMirrorMode.GlobalPyPiFirst
             : RuntimeMirrorMode.ChinaTunaFirst;
+        var rtFlavor = (SetupRuntimeFlavorCombo.SelectedItem is ComboBoxItem flItem && flItem.Tag as string == "cpu")
+            ? RuntimePackageFlavor.CpuOnly
+            : RuntimePackageFlavor.CudaGpu;
+
+        if (rtFlavor == RuntimePackageFlavor.CpuOnly && _settings.ExecutionDevice != ExecutionDeviceMode.Cpu)
+        {
+            _settings.ExecutionDevice = ExecutionDeviceMode.Cpu;
+            _settings.SampleSteps = 8;
+            _settingsStore.Save(_settings);
+        }
 
         var prog = new Progress<DownloadProgress>(p =>
         {
@@ -470,7 +481,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await ResourceDownloaderService.DownloadAllNeededInParallelAsync(
-                url, modelDir, rtDir, needModel, needRuntime, rtMode, prog, _downloadCts.Token);
+                url, modelDir, rtDir, needModel, needRuntime, rtMode, prog, _downloadCts.Token, rtFlavor);
             EvaluateResourceRootPreview(rootDir);
             SetupDownloadStatus.Foreground = _resCheck.IsReady ? okBrush : errBrush;
             SetupDownloadStatus.Text = _resCheck.IsReady
@@ -1308,6 +1319,20 @@ public sealed partial class MainWindow : Window
         ApplyTheme(_settings.Theme);
 
         SetStepsCombo.SelectedIndex = _settings.SampleSteps switch { 8 => 0, 32 => 2, _ => 1 };
+        SetExecutionDeviceCombo.SelectedIndex = _settings.ExecutionDevice switch
+        {
+            ExecutionDeviceMode.Cpu => 1,
+            ExecutionDeviceMode.Cuda => 2,
+            _ => 0
+        };
+        SetCpuThreadsCombo.SelectedIndex = _settings.CpuThreads switch
+        {
+            4 => 1,
+            8 => 2,
+            12 => 3,
+            16 => 4,
+            _ => 0
+        };
         SetHkQuickInput.Text = _settings.QuickInputHotkey;
         SetHkSkip.Text = _settings.SkipHotkey;
         SetHkStopAll.Text = _settings.StopAllHotkey;
@@ -1336,6 +1361,20 @@ public sealed partial class MainWindow : Window
         _settings.Theme = SetThemeCombo.SelectedIndex switch { 1 => AppThemeMode.Light, 2 => AppThemeMode.Dark, _ => AppThemeMode.System };
         ApplyTheme(_settings.Theme);
         _settings.SampleSteps = SetStepsCombo.SelectedIndex switch { 0 => 8, 2 => 32, _ => 16 };
+        _settings.ExecutionDevice = SetExecutionDeviceCombo.SelectedIndex switch
+        {
+            1 => ExecutionDeviceMode.Cpu,
+            2 => ExecutionDeviceMode.Cuda,
+            _ => ExecutionDeviceMode.Auto
+        };
+        _settings.CpuThreads = SetCpuThreadsCombo.SelectedIndex switch
+        {
+            1 => 4,
+            2 => 8,
+            3 => 12,
+            4 => 16,
+            _ => 0
+        };
         _settings.ShowToastOverlay = SetShowToast.IsOn;
         _settings.PlayErrorSound = SetPlayErrorSound.IsOn;
         _settings.OverlaySendMode = SetOverlaySendMode.SelectedIndex == 1 ? "CtrlEnterToSend" : "EnterToSend";

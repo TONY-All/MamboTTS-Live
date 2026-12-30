@@ -4,6 +4,7 @@ package inference
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"

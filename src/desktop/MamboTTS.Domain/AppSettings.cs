@@ -7,6 +7,13 @@ public enum AppThemeMode
     Dark
 }
 
+public enum ExecutionDeviceMode
+{
+    Auto, // 优先 CUDA，无 GPU 或加载失败时自动回退 CPU
+    Cuda,
+    Cpu
+}
+
 
 public sealed class AppSettings
 {
@@ -22,6 +29,8 @@ public sealed class AppSettings
     public float Volume { get; set; } = 1.0f; // PRD §3 default 100%
     public float Speed { get; set; } = 1.0f;  // PRD §3 default 1.00x (0.10 - 3.00)
     public int SampleSteps { get; set; } = 16; // Tuned via M4 benchmark (8/16/32)
+    public ExecutionDeviceMode ExecutionDevice { get; set; } = ExecutionDeviceMode.Auto;
+    public int CpuThreads { get; set; } = 0; // 0 = 自动（按物理核心数）
 
     // 3. 快捷键
     public string QuickInputHotkey { get; set; } = "Alt+Q";

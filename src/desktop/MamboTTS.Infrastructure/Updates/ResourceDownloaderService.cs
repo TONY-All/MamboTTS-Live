@@ -18,6 +18,12 @@ public enum RuntimeMirrorMode
     GlobalPyPiFirst = 1
 }
 
+public enum RuntimePackageFlavor
+{
+    CudaGpu = 0, // onnxruntime-gpu 1.19.2 + NVIDIA CUDA 12 / cuDNN 9 DLLs (~1.6 GB)
+    CpuOnly = 1  // onnxruntime 1.19.2 CPU only (~12 MB, works without NVIDIA GPU)
+}
+
 public static class ResourceDownloaderService
 {
     public const string ModelScopeManifestUrl =
@@ -41,6 +47,11 @@ public static class ResourceDownloaderService
         ("nvidia-cudnn-cu12", null),
         ("nvidia-cufft-cu12", null),
         ("nvidia-curand-cu12", null),
+    };
+
+    private static readonly (string Package, string? PinnedVersion)[] OfficialCpuRuntimeWheels =
+    {
+        ("onnxruntime", "1.19.2"),
     };
 
     public static double GetAvailableDiskSpaceGb(string path)
@@ -140,7 +151,8 @@ public static class ResourceDownloaderService
         bool needRuntime,
         RuntimeMirrorMode runtimeMirrorMode,
         IProgress<DownloadProgress>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        RuntimePackageFlavor runtimeFlavor = RuntimePackageFlavor.CudaGpu)
     {
         double freeGb = GetAvailableDiskSpaceGb(voiceModelTargetDir);
         if (freeGb >= 0 && freeGb < 4.5 && (needModel || needRuntime))
@@ -193,11 +205,12 @@ public static class ResourceDownloaderService
 
         if (needRuntime)
         {
-            progress?.Report(new DownloadProgress(0, "正在并发解析官方 PyPI 运行库清单（6 个包）..."));
+            var wheels = runtimeFlavor == RuntimePackageFlavor.CpuOnly ? OfficialCpuRuntimeWheels : OfficialRuntimeWheels;
+            progress?.Report(new DownloadProgress(0, $"正在并发解析官方 PyPI 运行库清单（{wheels.Length} 个包）..."));
             using var metaHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
             metaHttp.DefaultRequestHeaders.UserAgent.ParseAdd("MamboTTS-Live/1.0");
 
-            var resolveTasks = OfficialRuntimeWheels.Select(async w =>
+            var resolveTasks = wheels.Select(async w =>
             {
                 var (filename, officialUrl, sha256, size) = await ResolveWindowsWheelFromPyPiAsync(metaHttp, w.Package, w.PinnedVersion, ct).ConfigureAwait(false);
                 string? tunaUrl = officialUrl.StartsWith("https://files.pythonhosted.org/packages/", StringComparison.OrdinalIgnoreCase)

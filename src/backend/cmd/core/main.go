@@ -42,6 +42,7 @@ type coreServer struct {
 	extraDllDir   string
 	useCUDA       bool
 	sampleSteps   int
+	cpuThreads    int
 	isMock        bool
 	audioPipePath string
 
@@ -72,7 +73,7 @@ type coreServer struct {
 	shutdownCh chan struct{}
 }
 
-func newCoreServer(sessionID uint64, workerExe, packDir, ortDll, extraDllDir, audioPipePath string, useCUDA bool, sampleSteps int, isMock bool) *coreServer {
+func newCoreServer(sessionID uint64, workerExe, packDir, ortDll, extraDllDir, audioPipePath string, useCUDA bool, sampleSteps, cpuThreads int, isMock bool) *coreServer {
 	return &coreServer{
 		sessionID:     sessionID,
 		workerExe:     workerExe,
@@ -81,6 +82,7 @@ func newCoreServer(sessionID uint64, workerExe, packDir, ortDll, extraDllDir, au
 		extraDllDir:   extraDllDir,
 		useCUDA:       useCUDA,
 		sampleSteps:   sampleSteps,
+		cpuThreads:    cpuThreads,
 		isMock:        isMock,
 		audioPipePath: audioPipePath,
 		state:         pb.EngineState_ENGINE_STATE_UNLOADED,
@@ -131,6 +133,7 @@ func (s *coreServer) ensureWorkerLocked() error {
 			"--extra-dll-dir", s.extraDllDir,
 			fmt.Sprintf("--cuda=%v", s.useCUDA),
 			fmt.Sprintf("--steps=%d", s.sampleSteps),
+			fmt.Sprintf("--cpu-threads=%d", s.cpuThreads),
 		)
 	}
 	cmd := exec.Command(s.workerExe, args...)
@@ -614,6 +617,7 @@ func main() {
 	extraDllDir := flag.String("extra-dll-dir", "", "CUDA/cuDNN DLL directory")
 	useCUDA := flag.Bool("cuda", true, "use CUDA")
 	sampleSteps := flag.Int("steps", 32, "CFM sample steps")
+	cpuThreads := flag.Int("cpu-threads", 0, "CPU intra-op threads (0 = auto)")
 	mock := flag.Bool("mock", false, "use MamboMockWorker.exe instead of real worker")
 	flag.Parse()
 
@@ -647,7 +651,7 @@ func main() {
 	}
 	defer audioLn.Close()
 
-	srv := newCoreServer(*sessionID, *workerExe, *packDir, *ortDll, *extraDllDir, *audioPipe, *useCUDA, *sampleSteps, *mock)
+	srv := newCoreServer(*sessionID, *workerExe, *packDir, *ortDll, *extraDllDir, *audioPipe, *useCUDA, *sampleSteps, *cpuThreads, *mock)
 	go srv.acceptAudioLoop(audioLn)
 
 	gs := grpc.NewServer()

@@ -32,6 +32,7 @@ func main() {
 	extraDllDir := flag.String("extra-dll-dir", "", "CUDA/cuDNN DLL directory")
 	useCUDA := flag.Bool("cuda", true, "use CUDA execution provider")
 	sampleSteps := flag.Int("steps", 32, "CFM sample steps")
+	cpuThreads := flag.Int("cpu-threads", 0, "CPU intra-op threads (0 = auto)")
 	flag.Parse()
 
 	if *pipePath == "" {
@@ -69,6 +70,7 @@ func main() {
 			ExtraDllDir: *extraDllDir,
 			UseCUDA:     *useCUDA,
 			SampleSteps: *sampleSteps,
+			CPUThreads:  *cpuThreads,
 		})
 		if err != nil {
 			return nil, err

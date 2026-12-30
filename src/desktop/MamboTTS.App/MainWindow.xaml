@@ -416,12 +416,33 @@
                     <ColumnDefinition Width="Auto" />
                   </Grid.ColumnDefinitions>
                   <TextBlock Grid.Column="0" Text="CFM 采样步数" VerticalAlignment="Center" />
-                  <ComboBox x:Name="SetStepsCombo" Grid.Column="1" Width="220" SelectionChanged="SettingsChanged">
-                    <ComboBoxItem Content="8 步（极速 · RTF 0.45）" Tag="8" />
-                    <ComboBoxItem Content="16 步（均衡推荐 · RTF 0.59）" Tag="16" />
-                    <ComboBoxItem Content="32 步（基准精度 · RTF 0.78）" Tag="32" />
+                  <ComboBox x:Name="SetStepsCombo" Grid.Column="1" Width="260" SelectionChanged="SettingsChanged">
+                    <ComboBoxItem Content="8 步（极速 · CPU 推荐）" Tag="8" />
+                    <ComboBoxItem Content="16 步（均衡推荐）" Tag="16" />
+                    <ComboBoxItem Content="32 步（基准精度）" Tag="32" />
                   </ComboBox>
                 </Grid>
+                <Grid ColumnSpacing="12">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="110" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock Grid.Column="0" Text="推理设备" VerticalAlignment="Center" />
+                  <ComboBox x:Name="SetExecutionDeviceCombo" Grid.Column="1" Width="260" SelectionChanged="SettingsChanged">
+                    <ComboBoxItem Content="自动（优先 CUDA，无 N 卡切 CPU）" Tag="Auto" />
+                    <ComboBoxItem Content="仅 CPU（兼容无 NVIDIA 显卡）" Tag="Cpu" />
+                    <ComboBoxItem Content="强制 CUDA（NVIDIA GPU）" Tag="Cuda" />
+                  </ComboBox>
+                  <ComboBox x:Name="SetCpuThreadsCombo" Grid.Column="2" Width="170" SelectionChanged="SettingsChanged" ToolTipService.ToolTip="CPU 推理线程数（重启引擎生效）">
+                    <ComboBoxItem Content="CPU 线程：自动" Tag="0" />
+                    <ComboBoxItem Content="CPU 线程：4" Tag="4" />
+                    <ComboBoxItem Content="CPU 线程：8" Tag="8" />
+                    <ComboBoxItem Content="CPU 线程：12" Tag="12" />
+                    <ComboBoxItem Content="CPU 线程：16" Tag="16" />
+                  </ComboBox>
+                </Grid>
+                <TextBlock Text="修改采样步数、推理设备或 CPU 线程数后，重启应用或在「引擎」页卸载重预热生效。" FontSize="11" Opacity="0.62" TextWrapping="Wrap" />
               </StackPanel>
             </Expander>
 
@@ -674,7 +695,7 @@
                   <TextBox x:Name="SetupManifestUrlBox" Grid.Column="2" PlaceholderText="resource_manifest.json 链接" />
                 </Grid>
 
-                <!-- Runtime Mirror Row -->
+                <!-- Runtime Mirror + Flavor Row -->
                 <Grid ColumnSpacing="8">
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="84" />
@@ -686,7 +707,10 @@
                     <ComboBoxItem x:Name="RtItemCn" Content="TUNA PyPI (测速中...)" Tag="cn" />
                     <ComboBoxItem x:Name="RtItemGlobal" Content="PyPI Official (测速中...)" Tag="global" />
                   </ComboBox>
-                  <TextBlock Grid.Column="2" Text="并行拉取 ORT 1.19.2 GPU + CUDA 12 / cuDNN 9 全部 DLL（支持断点续传）" FontSize="12" Opacity="0.65" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                  <ComboBox x:Name="SetupRuntimeFlavorCombo" Grid.Column="2" SelectedIndex="0" HorizontalAlignment="Stretch">
+                    <ComboBoxItem Content="CUDA GPU 运行库（NVIDIA 显卡 · ~1.6 GB）" Tag="cuda" />
+                    <ComboBoxItem Content="仅 CPU 运行库（无 N 卡通用 · ~12 MB）" Tag="cpu" />
+                  </ComboBox>
                 </Grid>
               </StackPanel>
             </Border>

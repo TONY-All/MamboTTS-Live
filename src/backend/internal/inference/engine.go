@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -25,12 +26,14 @@ type Config struct {
 	ExtraDllDir string
 	UseCUDA     bool
 	SampleSteps int
+	CPUThreads  int // 0 = auto (physical core heuristic)
 }
 
 type Engine struct {
-	mu       sync.Mutex
-	cfg      Config
-	pack     *model.Pack
+	mu         sync.Mutex
+	cfg        Config
+	cpuThreads int
+	pack       *model.Pack
 	frontend *text.Frontend
 	api      *ort.API
 	env      *ort.Env
@@ -84,8 +87,21 @@ func NewEngine(cfg Config) (*Engine, error) {
 		}
 	}
 
+	cpuThreads := cfg.CPUThreads
+	if cpuThreads <= 0 {
+		// Empirical optimum on modern SMT/hybrid CPUs (benchmarked on i9-14900K: 12 threads beats 16 by 24%)
+		cpuThreads = runtime.NumCPU() / 2
+		if cpuThreads < 1 {
+			cpuThreads = 1
+		}
+		if cpuThreads > 12 {
+			cpuThreads = 12
+		}
+	}
+
 	e := &Engine{
 		cfg:              cfg,
+		cpuThreads:       cpuThreads,
 		pack:             pack,
 		frontend:         fe,
 		api:              api,
@@ -125,9 +141,9 @@ func NewEngine(cfg Config) (*Engine, error) {
 	case cudaCount == len(loadOrder):
 		e.providerSummary = "CUDAExecutionProvider (all 6 models)"
 	case cudaCount > 0:
-		e.providerSummary = fmt.Sprintf("CUDAExecutionProvider (%d/6 models, rest CPU)", cudaCount)
+		e.providerSummary = fmt.Sprintf("CUDAExecutionProvider (%d/6 models, rest CPU %d threads)", cudaCount, e.cpuThreads)
 	default:
-		e.providerSummary = "CPUExecutionProvider"
+		e.providerSummary = fmt.Sprintf("CPUExecutionProvider (%d threads)", e.cpuThreads)
 	}
 
 	return e, nil
@@ -155,6 +171,8 @@ func (e *Engine) loadSession(path string) (*ort.Session, string, error) {
 	}
 	defer opts.Close()
 	_ = opts.SetGraphOptimizationLevel(ort.GraphOptEnableAll)
+	_ = opts.SetIntraOpNumThreads(e.cpuThreads)
+	_ = opts.SetInterOpNumThreads(1)
 	sess, err := e.api.CreateSession(e.env, path, opts)
 	if err != nil {
 		return nil, "", err

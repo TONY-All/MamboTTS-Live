@@ -228,6 +228,10 @@ func (o *SessionOptions) SetIntraOpNumThreads(n int) error {
 	return o.api.checkStatus(o.api.call(slotSetIntraOpNumThreads, o.ptr, uintptr(n)))
 }
 
+func (o *SessionOptions) SetInterOpNumThreads(n int) error {
+	return o.api.checkStatus(o.api.call(slotSetInterOpNumThreads, o.ptr, uintptr(n)))
+}
+
 func (o *SessionOptions) SetGraphOptimizationLevel(level int) error {
 	return o.api.checkStatus(o.api.call(slotSetSessionGraphOptimizationLevel, o.ptr, uintptr(level)))
 }

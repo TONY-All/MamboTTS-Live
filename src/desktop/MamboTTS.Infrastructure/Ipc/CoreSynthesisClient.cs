@@ -18,6 +18,7 @@ public sealed class CoreClientOptions
     public string ExtraDllDir { get; init; } = "";
     public bool UseCuda { get; init; } = true;
     public int SampleSteps { get; init; } = 32;
+    public int CpuThreads { get; init; } = 0;
     public bool UseMockWorker { get; init; } = false;
 }
 
@@ -63,7 +64,7 @@ public sealed class CoreSynthesisClient : ISynthesisClient
         {
             coreExe = Path.Combine(AppContext.BaseDirectory, "MamboCore.exe");
         }
-        var args = $"--session {SessionId} --control-pipe \\\\.\\pipe\\{_controlPipeName} --audio-pipe \\\\.\\pipe\\{_audioPipeName} --pack \"{_options.PackDir}\" --ort-dll \"{_options.OrtDllPath}\" --extra-dll-dir \"{_options.ExtraDllDir}\" --cuda={_options.UseCuda.ToString().ToLowerInvariant()} --steps {_options.SampleSteps}";
+        var args = $"--session {SessionId} --control-pipe \\\\.\\pipe\\{_controlPipeName} --audio-pipe \\\\.\\pipe\\{_audioPipeName} --pack \"{_options.PackDir}\" --ort-dll \"{_options.OrtDllPath}\" --extra-dll-dir \"{_options.ExtraDllDir}\" --cuda={_options.UseCuda.ToString().ToLowerInvariant()} --steps {_options.SampleSteps} --cpu-threads {_options.CpuThreads}";
         if (_options.UseMockWorker)
         {
             args += " --mock";
