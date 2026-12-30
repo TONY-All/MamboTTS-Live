@@ -25,8 +25,8 @@ public sealed class CoreClientOptions
 public sealed class CoreSynthesisClient : ISynthesisClient
 {
     private CoreClientOptions _options;
-    private string _controlPipeName;
-    private string _audioPipeName;
+    private string _controlPipeName = "";
+    private string _audioPipeName = "";
     private Process? _coreProcess;
     private IntPtr _jobHandle;
     private GrpcChannel? _channel;

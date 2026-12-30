@@ -57,6 +57,8 @@ public sealed class AppSettings
     // 7. 资源路径与更新 (M7)
     public bool AutoCheckUpdates { get; set; } = false; // 默认关闭
     public string UpdateRepo { get; set; } = "TONY-All/MamboTTS-Live";
+    public string IgnoredUpdateVersion { get; set; } = "";
+    public string LastUpdateETag { get; set; } = "";
     public string ModelPackDir { get; set; } = "";
     public string RuntimeDir { get; set; } = "";
     public string ResourceManifestUrl { get; set; } = "https://www.modelscope.cn/models/tonyall/MamboTTS-Live-Models/resolve/master/resource_manifest.json";

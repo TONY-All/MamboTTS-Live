@@ -159,7 +159,16 @@ public sealed partial class MainWindow : Window
 
     private async Task InitializeCoreAsync(bool autoWarmup)
     {
-        DispatcherQueue.TryEnqueue(() => RefreshSetupWizardUi(autoShowIfMissing: true));
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            RefreshSetupWizardUi(autoShowIfMissing: true);
+            var prevUpdateErr = UpdateCheckerService.ConsumeLastUpdateError(AppPaths.DataRootDir);
+            if (!string.IsNullOrEmpty(prevUpdateErr))
+            {
+                ShowToast($"上次静默升级未完成：{prevUpdateErr}", true);
+                SetUpdateStatusDisplay($"上次升级异常：{prevUpdateErr}", new SolidColorBrush(Color.FromArgb(255, 248, 113, 113)));
+            }
+        });
         if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(_settings.UpdateRepo))
         {
             _ = RunUpdateCheckAsync(silentIfUpToDate: true);
@@ -540,9 +549,25 @@ public sealed partial class MainWindow : Window
     }
 
     private UpdateCheckResult? _latestUpdate;
+    private CancellationTokenSource? _upgradeCts;
     private bool _isUpgrading;
 
     private async void CheckUpdateBtn_Click(object sender, RoutedEventArgs e) => await RunUpdateCheckAsync(silentIfUpToDate: false);
+
+    private void CancelUpgradeBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _upgradeCts?.Cancel();
+        SetUpdateStatusDisplay("正在取消升级（已保留断点缓存）...", new SolidColorBrush(Color.FromArgb(255, 245, 158, 11)));
+    }
+
+    private void SetUpdateProgressDisplay(bool visible, double percent = 0)
+    {
+        var vis = visible ? Visibility.Visible : Visibility.Collapsed;
+        HelpUpdateProgress.Visibility = vis;
+        SettingsUpdateProgress.Visibility = vis;
+        HelpUpdateProgress.Value = percent;
+        SettingsUpdateProgress.Value = percent;
+    }
 
     private void SetUpdateStatusDisplay(string text, SolidColorBrush? brush = null)
     {
@@ -573,7 +598,13 @@ public sealed partial class MainWindow : Window
             }
         });
         string repo = string.IsNullOrWhiteSpace(_settings.UpdateRepo) ? "TONY-All/MamboTTS-Live" : _settings.UpdateRepo;
-        var res = await UpdateCheckerService.CheckGitHubReleaseAsync(repo);
+        var res = await UpdateCheckerService.CheckGitHubReleaseAsync(repo, _settings.LastUpdateETag, AppPaths.DataRootDir);
+        if (res.Ok && !string.IsNullOrWhiteSpace(res.ETag) && res.ETag != _settings.LastUpdateETag)
+        {
+            _settings.LastUpdateETag = res.ETag;
+            _settingsStore.Save(_settings);
+        }
+
         DispatcherQueue.TryEnqueue(async () =>
         {
             CheckUpdateBtn.IsEnabled = true;
@@ -583,11 +614,22 @@ public sealed partial class MainWindow : Window
                 if (!silentIfUpToDate)
                 {
                     SetUpdateStatusDisplay($"检查更新失败：{res.Error}", errBrush);
+                    if (!string.IsNullOrEmpty(res.ReleaseUrl))
+                    {
+                        _latestReleaseUrl = res.ReleaseUrl;
+                        OpenReleaseBtn.Visibility = Visibility.Visible;
+                    }
                 }
                 return;
             }
             if (res.HasUpdate)
             {
+                // Respect "Skip this version" only for automatic startup checks
+                if (silentIfUpToDate && res.LatestVersion.Equals(_settings.IgnoredUpdateVersion, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
                 _latestUpdate = res;
                 _latestReleaseUrl = res.ReleaseUrl;
                 bool canSilent = res.CanSilentUpgrade(AppPaths.IsPortable);
@@ -597,7 +639,7 @@ public sealed partial class MainWindow : Window
                 SettingsSilentUpgradeBtn.Visibility = canSilent ? Visibility.Visible : Visibility.Collapsed;
                 ShowToast($"发现新版本 v{res.LatestVersion}，可点击「立即静默升级」", false);
 
-                if (!silentIfUpToDate && Content?.XamlRoot != null)
+                if (Content?.XamlRoot != null)
                 {
                     string notes = string.IsNullOrWhiteSpace(res.ReleaseNotes)
                         ? "（暂无更新说明）"
@@ -605,9 +647,9 @@ public sealed partial class MainWindow : Window
                     var dlg = new ContentDialog
                     {
                         Title = $"发现新版本 v{res.LatestVersion}",
-                        Content = $"当前版本：v{res.CurrentVersion}\n升级模式：{(AppPaths.IsPortable ? "便携版（自动保留 data / models / runtime）" : "安装版（静默覆盖升级，保留用户数据）")}\n\n{notes}",
+                        Content = $"当前版本：v{res.CurrentVersion}\n升级模式：{(AppPaths.IsPortable ? "便携版（原子目录切换 + 失败自动回滚，保留 data / models / runtime）" : "安装版（强 SHA-256 校验 + 静默覆盖升级，保留用户数据）")}\n\n{notes}",
                         PrimaryButtonText = canSilent ? "立即静默升级" : "前往下载",
-                        SecondaryButtonText = canSilent ? "打开 Release 页面" : "",
+                        SecondaryButtonText = "跳过此版本",
                         CloseButtonText = "稍后再说",
                         DefaultButton = ContentDialogButton.Primary,
                         XamlRoot = Content.XamlRoot
@@ -620,7 +662,9 @@ public sealed partial class MainWindow : Window
                     }
                     else if (choice == ContentDialogResult.Secondary)
                     {
-                        OpenReleaseBtn_Click(this, new RoutedEventArgs());
+                        _settings.IgnoredUpdateVersion = res.LatestVersion;
+                        _settingsStore.Save(_settings);
+                        SetUpdateStatusDisplay($"已跳过 v{res.LatestVersion}（自动检查不再提示，仍可随时手动升级）", infoBrush);
                     }
                 }
             }
@@ -646,26 +690,41 @@ public sealed partial class MainWindow : Window
     {
         if (_isUpgrading) return;
         _isUpgrading = true;
+        _upgradeCts?.Dispose();
+        _upgradeCts = new CancellationTokenSource();
+
         var infoBrush = new SolidColorBrush(Color.FromArgb(255, 96, 178, 255));
         var errBrush = new SolidColorBrush(Color.FromArgb(255, 248, 113, 113));
+        var warnBrush = new SolidColorBrush(Color.FromArgb(255, 245, 158, 11));
 
         CheckUpdateBtn.IsEnabled = false;
         SettingsCheckUpdateBtn.IsEnabled = false;
         HelpSilentUpgradeBtn.IsEnabled = false;
         SettingsSilentUpgradeBtn.IsEnabled = false;
+        HelpCancelUpgradeBtn.Visibility = Visibility.Visible;
+        SettingsCancelUpgradeBtn.Visibility = Visibility.Visible;
+        SetUpdateProgressDisplay(true, 0);
 
         var prog = new Progress<DownloadProgress>(p =>
         {
-            DispatcherQueue.TryEnqueue(() => SetUpdateStatusDisplay(p.StatusText, infoBrush));
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                SetUpdateProgressDisplay(true, p.Percent);
+                SetUpdateStatusDisplay(p.StatusText, infoBrush);
+            });
         });
 
         try
         {
             await UpdateCheckerService.DownloadAndLaunchSilentUpgradeAsync(
-                update, AppPaths.IsPortable, AppPaths.PortableRootDir, prog);
-            ShowToast($"新版本 v{update.LatestVersion} 已就绪，正在静默升级并重启...", false);
+                update, AppPaths.IsPortable, AppPaths.PortableRootDir, AppPaths.DataRootDir, prog, _upgradeCts.Token);
+            ShowToast($"新版本 v{update.LatestVersion} 校验通过，正在静默升级并重启...", false);
             await Task.Delay(500);
             await ExitApplicationAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            SetUpdateStatusDisplay("已取消升级（已保留断点缓存，下次可续传）。", warnBrush);
         }
         catch (Exception ex)
         {
@@ -679,6 +738,9 @@ public sealed partial class MainWindow : Window
             SettingsCheckUpdateBtn.IsEnabled = true;
             HelpSilentUpgradeBtn.IsEnabled = true;
             SettingsSilentUpgradeBtn.IsEnabled = true;
+            HelpCancelUpgradeBtn.Visibility = Visibility.Collapsed;
+            SettingsCancelUpgradeBtn.Visibility = Visibility.Collapsed;
+            SetUpdateProgressDisplay(false, 0);
         }
     }
 
@@ -1364,6 +1426,8 @@ public sealed partial class MainWindow : Window
         SetWaitWarn.Value = _settings.WaitWarningSeconds;
         SetShowToast.IsOn = _settings.ShowToastOverlay;
         SetPlayErrorSound.IsOn = _settings.PlayErrorSound;
+        AboutVersionText.Text = $"版本：v{UpdateCheckerService.CurrentVersionString}";
+        SetupVersionBadgeText.Text = $"v{UpdateCheckerService.CurrentVersionString}";
         AboutDataDirText.Text = $"数据目录：{AppPaths.DataRootDir}";
         AboutModeText.Text = AppPaths.IsPortable ? "运行模式：便携绿色版（检测到 portable.flag）" : "运行模式：标准安装版";
         SetAutoCheckUpdates.IsOn = _settings.AutoCheckUpdates;
