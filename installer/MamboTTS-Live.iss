@@ -1,4 +1,4 @@
-﻿; MamboTTS Live — Inno Setup 6 Installer Script
+﻿; MamboTTS Live — Inno Setup 6 Bilingual Installer Script (zh-CN / en-US)
 ; Build via: pwsh -File scripts/package.ps1 -Version 1.0.0
 
 #ifndef MyAppVersion
@@ -42,16 +42,31 @@ UninstallDisplayName={#MyAppName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+ShowLanguageDialog=auto
 DisableProgramGroupPage=yes
 CloseApplications=yes
 RestartApplications=no
 
 [Languages]
+Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+chinesesimplified.AdditionalOptions=附加选项：
+chinesesimplified.CreateDesktopIcon=创建桌面快捷方式
+chinesesimplified.AutoStartTask=开机自动启动并最小化到系统托盘
+chinesesimplified.LaunchAfterInstall=启动 MamboTTS Live
+chinesesimplified.KeepUserDataPrompt=是否保留用户数据（历史记录、发音词典与应用设置）？%n选择“否”将删除数据目录：
+
+english.AdditionalOptions=Additional options:
+english.CreateDesktopIcon=Create a desktop shortcut
+english.AutoStartTask=Launch minimized to system tray at Windows startup
+english.LaunchAfterInstall=Launch MamboTTS Live
+english.KeepUserDataPrompt=Do you want to keep your user data (history, lexicon, and settings)?%nChoose "No" to delete:
+
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式 (Create Desktop Shortcut)"; GroupDescription: "附加选项:"
-Name: "autostart"; Description: "开机自动启动并最小化到系统托盘 (Launch minimized at Windows startup)"; GroupDescription: "附加选项:"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalOptions}"
+Name: "autostart"; Description: "{cm:AutoStartTask}"; GroupDescription: "{cm:AdditionalOptions}"; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "portable.flag,README-便携版说明.txt,data\*"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -64,7 +79,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MamboTTS-Live"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -77,8 +92,7 @@ begin
     if DirExists(DataDir) and (not UninstallSilent) then
     begin
       if MsgBox(
-        '是否保留用户数据（历史记录、发音词典与应用设置）？' + #13#10 +
-        '选择“否”将删除数据目录：' + #13#10 + DataDir,
+        ExpandConstant('{cm:KeepUserDataPrompt}') + #13#10 + DataDir,
         mbConfirmation, MB_YESNO
       ) = IDNO then
       begin
