@@ -339,7 +339,8 @@
                 <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
                   <Button Content="打开本机数据目录" Click="OpenDataDirBtn_Click" />
                   <Button x:Name="CheckUpdateBtn" Content="手动检查更新" Click="CheckUpdateBtn_Click" />
-                  <Button x:Name="OpenReleaseBtn" Content="前往下载新版本" Style="{ThemeResource AccentButtonStyle}" Visibility="Collapsed" Click="OpenReleaseBtn_Click" />
+                  <Button x:Name="HelpSilentUpgradeBtn" Content="立即静默升级" Style="{ThemeResource AccentButtonStyle}" Visibility="Collapsed" Click="SilentUpgradeBtn_Click" />
+                  <Button x:Name="OpenReleaseBtn" Content="前往下载" Visibility="Collapsed" Click="OpenReleaseBtn_Click" />
                 </StackPanel>
                 <TextBlock x:Name="UpdateStatusText" FontSize="12" Opacity="0.78" Visibility="Collapsed" TextWrapping="Wrap" />
               </StackPanel>
@@ -368,8 +369,11 @@
                 <ToggleSwitch x:Name="SetAutoCheckUpdates" Header="启动时自动检查 GitHub 更新（默认关闭，仅提示不强制下载）" IsOn="False" Toggled="SettingsChanged" />
                 <StackPanel Orientation="Horizontal" Spacing="12">
                   <TextBlock Text="更新仓库 (owner/repo)" Width="160" VerticalAlignment="Center" />
-                  <TextBox x:Name="SetUpdateRepo" Width="260" PlaceholderText="例如 yourname/MamboTTS-Live" LostFocus="SettingsChanged" />
+                  <TextBox x:Name="SetUpdateRepo" Width="260" PlaceholderText="例如 TONY-All/MamboTTS-Live" LostFocus="SettingsChanged" />
+                  <Button x:Name="SettingsCheckUpdateBtn" Content="检查更新" Click="CheckUpdateBtn_Click" />
+                  <Button x:Name="SettingsSilentUpgradeBtn" Content="立即静默升级" Style="{ThemeResource AccentButtonStyle}" Visibility="Collapsed" Click="SilentUpgradeBtn_Click" />
                 </StackPanel>
+                <TextBlock x:Name="SettingsUpdateStatusText" FontSize="12" Visibility="Collapsed" TextWrapping="Wrap" />
                 <StackPanel Orientation="Horizontal" Spacing="8">
                   <Button Content="配置模型与运行库路径..." Click="OpenSetupWizardBtn_Click" />
                 </StackPanel>

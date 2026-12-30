@@ -516,47 +516,146 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private UpdateCheckResult? _latestUpdate;
+    private bool _isUpgrading;
+
     private async void CheckUpdateBtn_Click(object sender, RoutedEventArgs e) => await RunUpdateCheckAsync(silentIfUpToDate: false);
+
+    private void SetUpdateStatusDisplay(string text, SolidColorBrush? brush = null)
+    {
+        UpdateStatusText.Text = text;
+        UpdateStatusText.Visibility = Visibility.Visible;
+        SettingsUpdateStatusText.Text = text;
+        SettingsUpdateStatusText.Visibility = Visibility.Visible;
+        if (brush != null)
+        {
+            UpdateStatusText.Foreground = brush;
+            SettingsUpdateStatusText.Foreground = brush;
+        }
+    }
 
     private async Task RunUpdateCheckAsync(bool silentIfUpToDate)
     {
+        var infoBrush = new SolidColorBrush(Color.FromArgb(255, 96, 178, 255));
+        var okBrush = new SolidColorBrush(Color.FromArgb(255, 76, 195, 138));
+        var errBrush = new SolidColorBrush(Color.FromArgb(255, 248, 113, 113));
+
         DispatcherQueue.TryEnqueue(() =>
         {
             CheckUpdateBtn.IsEnabled = false;
+            SettingsCheckUpdateBtn.IsEnabled = false;
             if (!silentIfUpToDate)
             {
-                UpdateStatusText.Text = "正在检查 GitHub Releases...";
-                UpdateStatusText.Visibility = Visibility.Visible;
+                SetUpdateStatusDisplay("正在检查 GitHub Releases...", infoBrush);
             }
         });
         var res = await UpdateCheckerService.CheckGitHubReleaseAsync(_settings.UpdateRepo);
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueue(async () =>
         {
             CheckUpdateBtn.IsEnabled = true;
+            SettingsCheckUpdateBtn.IsEnabled = true;
             if (!res.Ok)
             {
                 if (!silentIfUpToDate)
                 {
-                    UpdateStatusText.Text = res.Error;
-                    UpdateStatusText.Visibility = Visibility.Visible;
+                    SetUpdateStatusDisplay($"检查更新失败：{res.Error}", errBrush);
                 }
                 return;
             }
             if (res.HasUpdate)
             {
+                _latestUpdate = res;
                 _latestReleaseUrl = res.ReleaseUrl;
-                UpdateStatusText.Text = $"发现新版本 {res.LatestVersion}（当前 v{res.CurrentVersion}）";
-                UpdateStatusText.Visibility = Visibility.Visible;
+                bool canSilent = res.CanSilentUpgrade(AppPaths.IsPortable);
+                SetUpdateStatusDisplay($"✓ 发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）", okBrush);
                 OpenReleaseBtn.Visibility = Visibility.Visible;
-                ShowToast($"发现新版本 {res.LatestVersion}，可在「帮助与关于」前往下载", false);
+                HelpSilentUpgradeBtn.Visibility = canSilent ? Visibility.Visible : Visibility.Collapsed;
+                SettingsSilentUpgradeBtn.Visibility = canSilent ? Visibility.Visible : Visibility.Collapsed;
+                ShowToast($"发现新版本 v{res.LatestVersion}，可点击「立即静默升级」", false);
+
+                if (!silentIfUpToDate && Content?.XamlRoot != null)
+                {
+                    string notes = string.IsNullOrWhiteSpace(res.ReleaseNotes)
+                        ? "（暂无更新说明）"
+                        : (res.ReleaseNotes.Length > 400 ? res.ReleaseNotes[..400] + "…" : res.ReleaseNotes);
+                    var dlg = new ContentDialog
+                    {
+                        Title = $"发现新版本 v{res.LatestVersion}",
+                        Content = $"当前版本：v{res.CurrentVersion}\n升级模式：{(AppPaths.IsPortable ? "便携版（自动保留 data / models / runtime）" : "安装版（静默覆盖升级，保留用户数据）")}\n\n{notes}",
+                        PrimaryButtonText = canSilent ? "立即静默升级" : "前往下载",
+                        SecondaryButtonText = canSilent ? "打开 Release 页面" : "",
+                        CloseButtonText = "稍后再说",
+                        DefaultButton = ContentDialogButton.Primary,
+                        XamlRoot = Content.XamlRoot
+                    };
+                    var choice = await dlg.ShowAsync();
+                    if (choice == ContentDialogResult.Primary)
+                    {
+                        if (canSilent) await StartSilentUpgradeAsync(res);
+                        else OpenReleaseBtn_Click(this, new RoutedEventArgs());
+                    }
+                    else if (choice == ContentDialogResult.Secondary)
+                    {
+                        OpenReleaseBtn_Click(this, new RoutedEventArgs());
+                    }
+                }
             }
             else if (!silentIfUpToDate)
             {
-                UpdateStatusText.Text = $"当前已是最新版本（v{res.CurrentVersion}）";
-                UpdateStatusText.Visibility = Visibility.Visible;
+                SetUpdateStatusDisplay($"✓ 当前已是最新版本（v{res.CurrentVersion}）", okBrush);
                 OpenReleaseBtn.Visibility = Visibility.Collapsed;
+                HelpSilentUpgradeBtn.Visibility = Visibility.Collapsed;
+                SettingsSilentUpgradeBtn.Visibility = Visibility.Collapsed;
             }
         });
+    }
+
+    private async void SilentUpgradeBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_latestUpdate != null)
+        {
+            await StartSilentUpgradeAsync(_latestUpdate);
+        }
+    }
+
+    private async Task StartSilentUpgradeAsync(UpdateCheckResult update)
+    {
+        if (_isUpgrading) return;
+        _isUpgrading = true;
+        var infoBrush = new SolidColorBrush(Color.FromArgb(255, 96, 178, 255));
+        var errBrush = new SolidColorBrush(Color.FromArgb(255, 248, 113, 113));
+
+        CheckUpdateBtn.IsEnabled = false;
+        SettingsCheckUpdateBtn.IsEnabled = false;
+        HelpSilentUpgradeBtn.IsEnabled = false;
+        SettingsSilentUpgradeBtn.IsEnabled = false;
+
+        var prog = new Progress<DownloadProgress>(p =>
+        {
+            DispatcherQueue.TryEnqueue(() => SetUpdateStatusDisplay(p.StatusText, infoBrush));
+        });
+
+        try
+        {
+            await UpdateCheckerService.DownloadAndLaunchSilentUpgradeAsync(
+                update, AppPaths.IsPortable, AppPaths.PortableRootDir, prog);
+            ShowToast($"新版本 v{update.LatestVersion} 已就绪，正在静默升级并重启...", false);
+            await Task.Delay(500);
+            await ExitApplicationAsync();
+        }
+        catch (Exception ex)
+        {
+            SetUpdateStatusDisplay($"静默升级失败：{ex.Message}", errBrush);
+            ShowToast($"静默升级失败：{ex.Message}", true);
+        }
+        finally
+        {
+            _isUpgrading = false;
+            CheckUpdateBtn.IsEnabled = true;
+            SettingsCheckUpdateBtn.IsEnabled = true;
+            HelpSilentUpgradeBtn.IsEnabled = true;
+            SettingsSilentUpgradeBtn.IsEnabled = true;
+        }
     }
 
     private void OpenReleaseBtn_Click(object sender, RoutedEventArgs e)
