@@ -24,9 +24,9 @@ public sealed class CoreClientOptions
 
 public sealed class CoreSynthesisClient : ISynthesisClient
 {
-    private readonly CoreClientOptions _options;
-    private readonly string _controlPipeName;
-    private readonly string _audioPipeName;
+    private CoreClientOptions _options;
+    private string _controlPipeName;
+    private string _audioPipeName;
     private Process? _coreProcess;
     private IntPtr _jobHandle;
     private GrpcChannel? _channel;
@@ -36,7 +36,8 @@ public sealed class CoreSynthesisClient : ISynthesisClient
     private Task? _eventLoopTask;
     private Task? _audioLoopTask;
 
-    public ulong SessionId { get; }
+    public ulong SessionId { get; private set; }
+    public bool IsConnected => _grpc != null && _coreProcess is { HasExited: false };
     public EngineStatus Status { get; private set; } = EngineStatus.Unloaded;
     public string ExecutionProvider { get; private set; } = "";
     public string ModelPackId { get; private set; } = "";
@@ -47,12 +48,65 @@ public sealed class CoreSynthesisClient : ISynthesisClient
     public CoreSynthesisClient(CoreClientOptions options)
     {
         _options = options;
+        AllocateNewSessionPipes();
+    }
+
+    private void AllocateNewSessionPipes()
+    {
         Span<byte> rnd = stackalloc byte[8];
         RandomNumberGenerator.Fill(rnd);
         SessionId = BitConverter.ToUInt64(rnd) & 0x7FFFFFFFFFFFFFFFUL;
         if (SessionId == 0) SessionId = 1;
         _controlPipeName = $"mambo-ctrl-{SessionId}";
         _audioPipeName = $"mambo-audio-{SessionId}";
+    }
+
+    /// <summary>
+    /// Cleanly tears down any previous Core process/pipes, applies updated options (e.g. after first-run setup
+    /// or device/steps settings change), and starts a fresh MamboCore session with new named pipes.
+    /// </summary>
+    public async Task ReconfigureAndStartAsync(CoreClientOptions newOptions, CancellationToken ct = default)
+    {
+        await StopInternalAsync().ConfigureAwait(false);
+        _options = newOptions;
+        AllocateNewSessionPipes();
+        await StartAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task StopInternalAsync()
+    {
+        if (_grpc != null)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(800);
+                await _grpc.ShutdownAsync(new ShutdownRequest { SessionId = SessionId }, cancellationToken: cts.Token).ConfigureAwait(false);
+            }
+            catch { }
+        }
+        try { _bgCts?.Cancel(); } catch { }
+        try { _audioPipe?.Dispose(); } catch { }
+        try { _channel?.Dispose(); } catch { }
+        try
+        {
+            if (_coreProcess != null && !_coreProcess.HasExited)
+            {
+                _coreProcess.Kill(entireProcessTree: true);
+            }
+        }
+        catch { }
+        try { _coreProcess?.Dispose(); } catch { }
+        if (_jobHandle != IntPtr.Zero)
+        {
+            try { CloseHandle(_jobHandle); } catch { }
+            _jobHandle = IntPtr.Zero;
+        }
+        _grpc = null;
+        _audioPipe = null;
+        _channel = null;
+        _coreProcess = null;
+        _bgCts = null;
+        Status = EngineStatus.Unloaded;
     }
 
     public async Task StartAsync(CancellationToken ct = default)

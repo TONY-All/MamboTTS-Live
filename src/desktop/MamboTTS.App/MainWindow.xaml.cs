@@ -73,16 +73,7 @@ public sealed partial class MainWindow : Window
         }
 
         _resCheck = AppPaths.ValidateResources(_settings);
-        _client = new CoreSynthesisClient(new CoreClientOptions
-        {
-            CoreExePath = Path.Combine(AppContext.BaseDirectory, "MamboCore.exe"),
-            PackDir = _resCheck.ResolvedModelDir,
-            OrtDllPath = _resCheck.ResolvedOrtDllPath,
-            ExtraDllDir = _resCheck.ResolvedExtraDllDir,
-            UseCuda = _settings.ExecutionDevice != ExecutionDeviceMode.Cpu,
-            SampleSteps = _settings.SampleSteps is 8 or 16 or 32 ? _settings.SampleSteps : 16,
-            CpuThreads = _settings.CpuThreads
-        });
+        _client = new CoreSynthesisClient(BuildCoreOptions());
 
         _coord = new PlaybackQueueCoordinator(_client, _player, _sqlite, _sqlite, () => _settings);
         _coord.StateChanged += snap => DispatcherQueue.TryEnqueue(() => RenderSnapshot(snap));
@@ -124,24 +115,34 @@ public sealed partial class MainWindow : Window
         _ = InitializeCoreAsync(autoWarmup: !startMinimized);
     }
 
-    private async Task InitializeCoreAsync(bool autoWarmup)
+    private CoreClientOptions BuildCoreOptions() => new()
     {
-        DispatcherQueue.TryEnqueue(() => RefreshSetupWizardUi(autoShowIfMissing: true));
-        if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(_settings.UpdateRepo))
-        {
-            _ = RunUpdateCheckAsync(silentIfUpToDate: true);
-        }
+        CoreExePath = Path.Combine(AppContext.BaseDirectory, "MamboCore.exe"),
+        PackDir = _resCheck.ResolvedModelDir,
+        OrtDllPath = _resCheck.ResolvedOrtDllPath,
+        ExtraDllDir = _resCheck.ResolvedExtraDllDir,
+        UseCuda = _settings.ExecutionDevice != ExecutionDeviceMode.Cpu,
+        SampleSteps = _settings.SampleSteps is 8 or 16 or 32 ? _settings.SampleSteps : 16,
+        CpuThreads = _settings.CpuThreads
+    };
+
+    private async Task StartOrRestartCoreAsync(bool autoWarmup)
+    {
         if (!_resCheck.IsReady)
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                HomeEngineStatusText.Text = "引擎：等待配置模型包与 CUDA 运行库";
+                HomeEngineStatusText.Text = "引擎：等待配置模型包与运行库";
             });
             return;
         }
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            HomeEngineStatusText.Text = "引擎：正在启动核心并预热...";
+        });
         try
         {
-            await _client.StartAsync();
+            await _client.ReconfigureAndStartAsync(BuildCoreOptions());
             if (autoWarmup) await _client.WarmupAsync();
             _lastCoreStatus = await _client.GetStatusAsync();
             DispatcherQueue.TryEnqueue(() => RenderSnapshot(_coord.GetSnapshot()));
@@ -154,6 +155,16 @@ public sealed partial class MainWindow : Window
                 ShowToast($"核心启动失败：{ex.Message}", true);
             });
         }
+    }
+
+    private async Task InitializeCoreAsync(bool autoWarmup)
+    {
+        DispatcherQueue.TryEnqueue(() => RefreshSetupWizardUi(autoShowIfMissing: true));
+        if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(_settings.UpdateRepo))
+        {
+            _ = RunUpdateCheckAsync(silentIfUpToDate: true);
+        }
+        await StartOrRestartCoreAsync(autoWarmup);
     }
 
     private void ShowSetupPage(bool show)
@@ -519,7 +530,8 @@ public sealed partial class MainWindow : Window
         if (_resCheck.IsReady)
         {
             ShowSetupPage(false);
-            ShowToast("模型与运行库校验通过！如修改了目录，重启后按新路径加载。", false);
+            ShowToast("模型与运行库校验通过，正在自动启动并预热引擎...", false);
+            _ = StartOrRestartCoreAsync(autoWarmup: true);
         }
         else
         {
@@ -711,6 +723,7 @@ public sealed partial class MainWindow : Window
         var snap = _coord.GetSnapshot();
         bool loaded = snap.EngineStatus is EngineStatus.Ready or EngineStatus.Synthesizing;
         if (loaded) { if (snap.CanUnloadEngine) await _client.UnloadAsync(); }
+        else if (!_client.IsConnected) await StartOrRestartCoreAsync(autoWarmup: true);
         else await _client.WarmupAsync();
     }
 
@@ -1072,7 +1085,11 @@ public sealed partial class MainWindow : Window
     }
     private async void SkipBtn_Click(object sender, RoutedEventArgs e) => await _coord.SkipCurrentAsync();
     private async void StopAllBtn_Click(object sender, RoutedEventArgs e) => await _coord.StopAllAsync();
-    private async void WarmupBtn_Click(object sender, RoutedEventArgs e) => await _client.WarmupAsync();
+    private async void WarmupBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _resCheck = AppPaths.ValidateResources(_settings);
+        await StartOrRestartCoreAsync(autoWarmup: true);
+    }
     private async void UnloadBtn_Click(object sender, RoutedEventArgs e) => await _client.UnloadAsync();
     private async void RecoverBtn_Click(object sender, RoutedEventArgs e)
     {
