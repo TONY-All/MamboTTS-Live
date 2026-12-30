@@ -1,0 +1,10 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="MamboTTS.Domain/MamboTTS.Domain.csproj" />
+  <Project Path="MamboTTS.Application/MamboTTS.Application.csproj" />
+  <Project Path="MamboTTS.Audio/MamboTTS.Audio.csproj" />
+  <Project Path="MamboTTS.Infrastructure/MamboTTS.Infrastructure.csproj" />
+  <Project Path="MamboTTS.App/MamboTTS.App.csproj" />
+</Solution>

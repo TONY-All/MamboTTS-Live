@@ -1,0 +1,175 @@
+syntax = "proto3";
+
+package mambotts.ipc.v1;
+
+option go_package = "github.com/mambotts/mambotts-live/backend/internal/ipc/pb;pb";
+option csharp_namespace = "MamboTTS.Infrastructure.Ipc.Pb";
+
+service MamboCore {
+  rpc Handshake (HandshakeRequest) returns (HandshakeResponse);
+  rpc ConfirmAudioStream (ConfirmAudioStreamRequest) returns (ConfirmAudioStreamResponse);
+  rpc GetStatus (GetStatusRequest) returns (StatusResponse);
+  rpc Warmup (WarmupRequest) returns (OperationResponse);
+  rpc Unload (UnloadRequest) returns (OperationResponse);
+  rpc Synthesize (SynthesizeRequest) returns (SynthesizeResponse);
+  rpc Cancel (CancelRequest) returns (OperationResponse);
+  rpc CancelAll (CancelAllRequest) returns (OperationResponse);
+  rpc SubscribeEvents (SubscribeEventsRequest) returns (stream CoreEvent);
+  rpc Shutdown (ShutdownRequest) returns (OperationResponse);
+}
+
+enum EngineState {
+  ENGINE_STATE_UNSPECIFIED = 0;
+  ENGINE_STATE_UNLOADED = 1;
+  ENGINE_STATE_WARMING_UP = 2;
+  ENGINE_STATE_READY = 3;
+  ENGINE_STATE_SYNTHESIZING = 4;
+  ENGINE_STATE_UNLOADING = 5;
+  ENGINE_STATE_FAULT = 6;
+}
+
+enum ErrorCode {
+  ERROR_CODE_NONE = 0;
+  ERROR_CODE_INVALID_ARGUMENT = 1;
+  ERROR_CODE_VERSION_MISMATCH = 2;
+  ERROR_CODE_SESSION_MISMATCH = 3;
+  ERROR_CODE_MODEL_INVALID = 4;
+  ERROR_CODE_ENGINE_NOT_READY = 5;
+  ERROR_CODE_GPU_OOM = 6;
+  ERROR_CODE_WORKER_EXITED = 7;
+  ERROR_CODE_CANCELLED = 8;
+  ERROR_CODE_IPC_BROKEN = 9;
+  ERROR_CODE_FRAME_CORRUPT = 10;
+  ERROR_CODE_INTERNAL = 11;
+}
+
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_ENGINE_STATE = 1;
+  EVENT_TYPE_SYNTH_STARTED = 2;
+  EVENT_TYPE_SYNTH_FIRST_CHUNK = 3;
+  EVENT_TYPE_SYNTH_COMPLETED = 4;
+  EVENT_TYPE_SYNTH_CANCELLED = 5;
+  EVENT_TYPE_SYNTH_FAILED = 6;
+  EVENT_TYPE_WORKER_FAULT = 7;
+}
+
+message AudioFormat {
+  uint32 format_id = 1;
+  uint32 sample_rate = 2;
+  uint32 channels = 3;
+  uint32 bytes_per_sample = 4;
+  bool is_float = 5;
+}
+
+message HandshakeRequest {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  uint64 session_id = 3;
+  string client_version = 4;
+}
+
+message HandshakeResponse {
+  bool ok = 1;
+  ErrorCode error_code = 2;
+  string error_message = 3;
+  uint32 protocol_major = 4;
+  uint32 protocol_minor = 5;
+  string core_version = 6;
+  string model_pack_id = 7;
+  string execution_provider = 8;
+  AudioFormat audio_format = 9;
+  EngineState engine_state = 10;
+}
+
+message ConfirmAudioStreamRequest {
+  uint64 session_id = 1;
+}
+
+message ConfirmAudioStreamResponse {
+  bool ok = 1;
+  ErrorCode error_code = 2;
+  string error_message = 3;
+}
+
+message GetStatusRequest {
+  uint64 session_id = 1;
+}
+
+message StatusResponse {
+  EngineState engine_state = 1;
+  string execution_provider = 2;
+  string model_pack_id = 3;
+  uint32 worker_pid = 4;
+  uint32 core_pid = 5;
+  uint64 vram_used_mb = 6;
+  uint64 vram_total_mb = 7;
+  ErrorCode last_error_code = 8;
+  string last_error_message = 9;
+}
+
+message WarmupRequest {
+  uint64 session_id = 1;
+  string operation_id = 2;
+}
+
+message UnloadRequest {
+  uint64 session_id = 1;
+  string operation_id = 2;
+}
+
+message SynthesizeRequest {
+  uint64 session_id = 1;
+  uint64 epoch = 2;
+  uint64 message_id = 3;
+  uint32 attempt = 4;
+  string text = 5;
+  float speed = 6;
+}
+
+message SynthesizeResponse {
+  bool accepted = 1;
+  ErrorCode error_code = 2;
+  string error_message = 3;
+}
+
+message CancelRequest {
+  uint64 session_id = 1;
+  uint64 message_id = 2;
+  uint32 attempt = 3;
+}
+
+message CancelAllRequest {
+  uint64 session_id = 1;
+  uint64 up_to_epoch = 2;
+}
+
+message SubscribeEventsRequest {
+  uint64 session_id = 1;
+}
+
+message CoreEvent {
+  uint64 event_seq = 1;
+  EventType type = 2;
+  uint64 session_id = 3;
+  uint64 epoch = 4;
+  uint64 message_id = 5;
+  uint32 attempt = 6;
+  EngineState engine_state = 7;
+  ErrorCode error_code = 8;
+  string detail = 9;
+  uint64 total_samples = 10;
+  double first_chunk_ms = 11;
+  double total_synth_ms = 12;
+  string execution_provider = 13;
+}
+
+message ShutdownRequest {
+  uint64 session_id = 1;
+}
+
+message OperationResponse {
+  bool ok = 1;
+  ErrorCode error_code = 2;
+  string error_message = 3;
+}

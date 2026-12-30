@@ -1,0 +1,1178 @@
+using MamboTTS.App.Services;
+using MamboTTS.Application;
+using MamboTTS.Audio;
+using MamboTTS.Domain;
+using MamboTTS.Infrastructure.Ipc;
+using MamboTTS.Infrastructure.Persistence;
+using MamboTTS.Infrastructure.Updates;
+using Windows.Storage.Pickers;
+using Microsoft.UI.Input;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Animation;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics;
+using Windows.System;
+using Windows.UI.Core;
+
+namespace MamboTTS.App;
+
+public sealed partial class MainWindow : Window
+{
+    private readonly SingleInstanceGuard _singleInstance;
+    private readonly SettingsStore _settingsStore = new();
+    private readonly SqliteStore _sqlite = new();
+    private readonly WasapiAudioPlayer _player = new();
+    private readonly CoreSynthesisClient _client;
+    private readonly PlaybackQueueCoordinator _coord;
+    private readonly IntPtr _hwnd;
+    private readonly GlobalHotkeyService _hotkeys;
+    private readonly TrayIconService _tray;
+    private readonly ToastOverlayService _toast = new();
+    private readonly QuickInputOverlay _quickInput;
+    private readonly DispatcherTimer _uiTimer;
+
+    private AppSettings _settings;
+    private IReadOnlyList<AudioDeviceInfo> _devices = Array.Empty<AudioDeviceInfo>();
+    private CoreStatusSnapshot? _lastCoreStatus;
+    private ResourceValidationResult _resCheck = null!;
+    private string _latestReleaseUrl = "";
+    private int _tickCount;
+    private bool _isLoadingUi = true;
+    private bool _isExiting;
+    private bool _isSidebarOpen = true;
+    private string _activePage = "live";
+
+    public MainWindow(SingleInstanceGuard singleInstance, bool startMinimized)
+    {
+        InitializeComponent();
+        _singleInstance = singleInstance;
+        _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(AppTitleBar);
+        var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+        if (File.Exists(icoPath)) AppWindow.SetIcon(icoPath);
+        double dpiScale = Math.Max(1.0, GetDpiForWindow(_hwnd) / 96.0);
+        AppWindow.Resize(new SizeInt32((int)Math.Round(1020 * dpiScale), (int)Math.Round(740 * dpiScale)));
+        SizeChanged += MainWindow_SizeChanged;
+
+        _settings = _settingsStore.Load();
+        _sqlite.MarkUnfinishedAsInterrupted();
+
+        _player.Volume = Math.Clamp(_settings.Volume, 0f, 1f);
+        if (!string.IsNullOrEmpty(_settings.PreferredDeviceId))
+        {
+            _player.SelectDevice(_settings.PreferredDeviceId);
+        }
+
+        _resCheck = AppPaths.ValidateResources(_settings);
+        _client = new CoreSynthesisClient(new CoreClientOptions
+        {
+            CoreExePath = Path.Combine(AppContext.BaseDirectory, "MamboCore.exe"),
+            PackDir = _resCheck.ResolvedModelDir,
+            OrtDllPath = _resCheck.ResolvedOrtDllPath,
+            ExtraDllDir = _resCheck.ResolvedExtraDllDir,
+            UseCuda = true,
+            SampleSteps = _settings.SampleSteps is 8 or 16 or 32 ? _settings.SampleSteps : 16
+        });
+
+        _coord = new PlaybackQueueCoordinator(_client, _player, _sqlite, _sqlite, () => _settings);
+        _coord.StateChanged += snap => DispatcherQueue.TryEnqueue(() => RenderSnapshot(snap));
+        _coord.ToastRequested += (msg, warn) => DispatcherQueue.TryEnqueue(() => ShowToast(msg, warn));
+
+        _quickInput = new QuickInputOverlay(
+            () => _settings,
+            () => _coord.GetSnapshot().PauseReasons,
+            () => _coord.GetSnapshot().EngineStatus,
+            () => _sqlite.Query(limit: 30),
+            text => _coord.SubmitAsync(text),
+            ShowToast);
+
+        _hotkeys = new GlobalHotkeyService(_hwnd);
+        _hotkeys.HotkeyPressed += OnGlobalHotkeyPressed;
+
+        _tray = new TrayIconService(_hwnd, BuildTrayState);
+        _tray.OpenMainWindowRequested += () => DispatcherQueue.TryEnqueue(ShowAndFocus);
+        _tray.PauseOrResumeOrRecoverRequested += () => DispatcherQueue.TryEnqueue(HandleTrayPauseOrRecover);
+        _tray.SkipRequested += () => _ = _coord.SkipCurrentAsync();
+        _tray.StopAllRequested += () => _ = _coord.StopAllAsync();
+        _tray.WarmupOrUnloadRequested += () => DispatcherQueue.TryEnqueue(HandleTrayWarmupOrUnload);
+        _tray.ExitRequested += () => DispatcherQueue.TryEnqueue(() => _ = ExitApplicationAsync());
+
+        _singleInstance.ActivationRequested += () => DispatcherQueue.TryEnqueue(ShowAndFocus);
+        AppWindow.Closing += AppWindow_Closing;
+
+        LoadDevices();
+        ApplySettingsToUi();
+        ApplyHotkeysFromSettings();
+        RefreshLexiconList();
+        RefreshHistoryList();
+        _isLoadingUi = false;
+
+        _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _uiTimer.Tick += UiTimer_Tick;
+        _uiTimer.Start();
+
+        _ = InitializeCoreAsync(autoWarmup: !startMinimized);
+    }
+
+    private async Task InitializeCoreAsync(bool autoWarmup)
+    {
+        DispatcherQueue.TryEnqueue(() => RefreshSetupWizardUi(autoShowIfMissing: true));
+        if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(_settings.UpdateRepo))
+        {
+            _ = RunUpdateCheckAsync(silentIfUpToDate: true);
+        }
+        if (!_resCheck.IsReady)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                HomeEngineStatusText.Text = "引擎：等待配置模型包与 CUDA 运行库";
+            });
+            return;
+        }
+        try
+        {
+            await _client.StartAsync();
+            if (autoWarmup) await _client.WarmupAsync();
+            _lastCoreStatus = await _client.GetStatusAsync();
+            DispatcherQueue.TryEnqueue(() => RenderSnapshot(_coord.GetSnapshot()));
+        }
+        catch (Exception ex)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                HomeEngineStatusText.Text = $"引擎启动失败：{ex.Message}";
+                ShowToast($"核心启动失败：{ex.Message}", true);
+            });
+        }
+    }
+
+    private void ShowSetupPage(bool show)
+    {
+        PageSetup.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        MainWorkspaceGrid.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
+        AppTitleBar.IsPaneToggleButtonVisible = !show;
+        if (show)
+        {
+            AppTitleBar.Subtitle = "首次环境配置";
+        }
+        else
+        {
+            NavigateTo(_activePage);
+        }
+    }
+
+    private CancellationTokenSource? _downloadCts;
+
+    private void RefreshSetupWizardUi(bool autoShowIfMissing = true)
+    {
+        SetupModelDirBox.Text = string.IsNullOrWhiteSpace(_settings.ModelPackDir) ? _resCheck.ResolvedModelDir : _settings.ModelPackDir;
+        SetupRuntimeDirBox.Text = string.IsNullOrWhiteSpace(_settings.RuntimeDir)
+            ? (string.IsNullOrEmpty(_resCheck.ResolvedOrtDllPath) ? AppPaths.DefaultRuntimeDir : Path.GetDirectoryName(_resCheck.ResolvedOrtDllPath) ?? "")
+            : _settings.RuntimeDir;
+
+        string manifestUrl = string.IsNullOrWhiteSpace(_settings.ResourceManifestUrl)
+            ? ResourceDownloaderService.ModelScopeManifestUrl
+            : _settings.ResourceManifestUrl;
+        SetupManifestUrlBox.Text = manifestUrl;
+        SetupMirrorCombo.SelectedIndex = manifestUrl.Equals(ResourceDownloaderService.ModelScopeManifestUrl, StringComparison.OrdinalIgnoreCase) ? 0
+            : manifestUrl.Equals(ResourceDownloaderService.HfMirrorManifestUrl, StringComparison.OrdinalIgnoreCase) ? 1
+            : manifestUrl.Equals(ResourceDownloaderService.HuggingFaceManifestUrl, StringComparison.OrdinalIgnoreCase) ? 2
+            : 3;
+
+        double freeGb = ResourceDownloaderService.GetAvailableDiskSpaceGb(SetupModelDirBox.Text);
+        SetupDiskInfoText.Text = freeGb >= 0 ? $"目标盘可用 {freeGb:F1} GB" : "";
+
+        SetupModelStatusText.Text = _resCheck.ModelPackReady ? "✓ 已就绪" : "✗ 缺失模型文件";
+        SetupRuntimeStatusText.Text = _resCheck.RuntimeReady ? "✓ 已就绪" : "✗ 未检测到 onnxruntime.dll";
+
+        if (!_resCheck.IsReady)
+        {
+            SetupMissingText.Text = "检测到资源未就绪：" + string.Join("；", _resCheck.MissingItems);
+            SetupBackBtn.Visibility = Visibility.Collapsed;
+            SetupSaveBtn.Content = "保存路径并重新检测";
+            if (autoShowIfMissing) ShowSetupPage(true);
+        }
+        else
+        {
+            SetupMissingText.Text = "✓ 模型包与 CUDA 运行库均已就绪，可直接进入主界面。";
+            SetupBackBtn.Visibility = Visibility.Visible;
+            SetupSaveBtn.Content = "保存并进入主界面";
+        }
+    }
+
+    private void SetupMirrorCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (SetupManifestUrlBox == null) return;
+        if (SetupMirrorCombo.SelectedItem is ComboBoxItem item && item.Tag is string tag)
+        {
+            if (tag == "ms") SetupManifestUrlBox.Text = ResourceDownloaderService.ModelScopeManifestUrl;
+            else if (tag == "hfm") SetupManifestUrlBox.Text = ResourceDownloaderService.HfMirrorManifestUrl;
+            else if (tag == "hf") SetupManifestUrlBox.Text = ResourceDownloaderService.HuggingFaceManifestUrl;
+        }
+    }
+
+    private void SetupCancelDownloadBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _downloadCts?.Cancel();
+        SetupDownloadStatus.Text = "正在取消下载（已保留 .part 断点缓存，下次可继续下载）...";
+    }
+
+    private void OpenSetupWizardBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _resCheck = AppPaths.ValidateResources(_settings);
+        RefreshSetupWizardUi(autoShowIfMissing: false);
+        ShowSetupPage(true);
+    }
+
+    private void SetupBackBtn_Click(object sender, RoutedEventArgs e)
+    {
+        ShowSetupPage(false);
+    }
+
+    private async void BrowseModelDirBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var path = await PickFolderAsync();
+        if (!string.IsNullOrEmpty(path)) SetupModelDirBox.Text = path;
+    }
+
+    private async void BrowseRuntimeDirBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var path = await PickFolderAsync();
+        if (!string.IsNullOrEmpty(path)) SetupRuntimeDirBox.Text = path;
+    }
+
+    private async Task<string?> PickFolderAsync()
+    {
+        var picker = new FolderPicker();
+        picker.FileTypeFilter.Add("*");
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, _hwnd);
+        var folder = await picker.PickSingleFolderAsync();
+        return folder?.Path;
+    }
+
+    private async void SetupDownloadBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var url = string.IsNullOrWhiteSpace(SetupManifestUrlBox.Text)
+            ? ResourceDownloaderService.ModelScopeManifestUrl
+            : SetupManifestUrlBox.Text.Trim();
+        SetupManifestUrlBox.Text = url;
+
+        string modelDir = string.IsNullOrWhiteSpace(SetupModelDirBox.Text) ? AppPaths.DefaultModelsDir : SetupModelDirBox.Text.Trim();
+        string rtDir = string.IsNullOrWhiteSpace(SetupRuntimeDirBox.Text) ? AppPaths.DefaultRuntimeDir : SetupRuntimeDirBox.Text.Trim();
+
+        _settings.ModelPackDir = modelDir;
+        _settings.RuntimeDir = rtDir;
+        _settings.ResourceManifestUrl = url;
+        _settingsStore.Save(_settings);
+        _resCheck = AppPaths.ValidateResources(_settings);
+
+        bool needModel = !_resCheck.ModelPackReady;
+        bool needRuntime = !_resCheck.RuntimeReady;
+        if (!needModel && !needRuntime)
+        {
+            SetupDownloadStatus.Text = "✓ 本机模型包与运行库均已就绪，无需重复下载。";
+            SetupDownloadStatus.Visibility = Visibility.Visible;
+            RefreshSetupWizardUi(autoShowIfMissing: false);
+            return;
+        }
+
+        _downloadCts?.Dispose();
+        _downloadCts = new CancellationTokenSource();
+        SetupDownloadBtn.IsEnabled = false;
+        SetupCancelDownloadBtn.Visibility = Visibility.Visible;
+        SetupDownloadProgress.Visibility = Visibility.Visible;
+        SetupDownloadStatus.Visibility = Visibility.Visible;
+
+        var prog = new Progress<DownloadProgress>(p =>
+        {
+            SetupDownloadProgress.Value = p.Percent;
+            SetupDownloadStatus.Text = p.StatusText;
+        });
+        try
+        {
+            await ResourceDownloaderService.DownloadFromManifestAsync(url, modelDir, rtDir, needModel, needRuntime, prog, _downloadCts.Token);
+            SetupModelDirBox.Text = modelDir;
+            SetupRuntimeDirBox.Text = rtDir;
+            _resCheck = AppPaths.ValidateResources(_settings);
+            RefreshSetupWizardUi(autoShowIfMissing: false);
+            SetupDownloadStatus.Text = _resCheck.IsReady
+                ? "✓ 下载、SHA-256 校验与解压全部完成！点击「保存并进入主界面」即可开始使用。"
+                : "下载已完成，请点击「保存路径并重新检测」。";
+        }
+        catch (OperationCanceledException)
+        {
+            SetupDownloadStatus.Text = "已取消下载（已保留 .part 断点文件，下次点击可续传）。";
+        }
+        catch (Exception ex)
+        {
+            SetupDownloadStatus.Text = $"下载失败：{ex.Message}";
+        }
+        finally
+        {
+            SetupDownloadBtn.IsEnabled = true;
+            SetupCancelDownloadBtn.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void SetupSaveVerifyBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.ModelPackDir = SetupModelDirBox.Text.Trim();
+        _settings.RuntimeDir = SetupRuntimeDirBox.Text.Trim();
+        _settings.ResourceManifestUrl = SetupManifestUrlBox.Text.Trim();
+        _settingsStore.Save(_settings);
+        _resCheck = AppPaths.ValidateResources(_settings);
+        RefreshSetupWizardUi(autoShowIfMissing: false);
+        if (_resCheck.IsReady)
+        {
+            ShowSetupPage(false);
+            ShowToast("模型与运行库校验通过！如修改了目录，重启后按新路径加载。", false);
+        }
+        else
+        {
+            ShowToast("仍有资源缺失，请检查所选目录。", true);
+        }
+    }
+
+    private async void CheckUpdateBtn_Click(object sender, RoutedEventArgs e) => await RunUpdateCheckAsync(silentIfUpToDate: false);
+
+    private async Task RunUpdateCheckAsync(bool silentIfUpToDate)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            CheckUpdateBtn.IsEnabled = false;
+            if (!silentIfUpToDate)
+            {
+                UpdateStatusText.Text = "正在检查 GitHub Releases...";
+                UpdateStatusText.Visibility = Visibility.Visible;
+            }
+        });
+        var res = await UpdateCheckerService.CheckGitHubReleaseAsync(_settings.UpdateRepo);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            CheckUpdateBtn.IsEnabled = true;
+            if (!res.Ok)
+            {
+                if (!silentIfUpToDate)
+                {
+                    UpdateStatusText.Text = res.Error;
+                    UpdateStatusText.Visibility = Visibility.Visible;
+                }
+                return;
+            }
+            if (res.HasUpdate)
+            {
+                _latestReleaseUrl = res.ReleaseUrl;
+                UpdateStatusText.Text = $"发现新版本 {res.LatestVersion}（当前 v{res.CurrentVersion}）";
+                UpdateStatusText.Visibility = Visibility.Visible;
+                OpenReleaseBtn.Visibility = Visibility.Visible;
+                ShowToast($"发现新版本 {res.LatestVersion}，可在「帮助与关于」前往下载", false);
+            }
+            else if (!silentIfUpToDate)
+            {
+                UpdateStatusText.Text = $"当前已是最新版本（v{res.CurrentVersion}）";
+                UpdateStatusText.Visibility = Visibility.Visible;
+                OpenReleaseBtn.Visibility = Visibility.Collapsed;
+            }
+        });
+    }
+
+    private void OpenReleaseBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrEmpty(_latestReleaseUrl))
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = _latestReleaseUrl, UseShellExecute = true }); } catch { }
+        }
+    }
+
+    private void ShowAndFocus() { AppWindow.Show(); Activate(); }
+
+    private void ShowToast(string message, bool isWarning)
+    {
+        if (_settings.ShowToastOverlay) _toast.Show(message, isWarning, _settings.PlayErrorSound);
+    }
+
+    private TrayMenuState BuildTrayState()
+    {
+        var snap = _coord.GetSnapshot();
+        string summary = $"MamboTTS · {MapEngineText(snap.EngineStatus)} · {snap.ActiveDeviceName}";
+        if (snap.PauseReasons.IsPaused()) summary += $" ({snap.PauseReasons.ToDisplayText()})";
+        bool loaded = snap.EngineStatus is EngineStatus.Ready or EngineStatus.Synthesizing;
+        return new TrayMenuState(summary, snap.PauseReasons.IsPaused(), snap.PauseReasons.HasFault(), snap.CanUnloadEngine, loaded);
+    }
+
+    private async void HandleTrayPauseOrRecover()
+    {
+        var snap = _coord.GetSnapshot();
+        if (snap.PauseReasons.HasFault())
+        {
+            var (ok, msg) = await _coord.RecoverFromFaultAsync();
+            ShowToast(msg, !ok);
+        }
+        else if (snap.PauseReasons.HasFlag(PauseReasons.Manual)) _coord.TryResumeManual(false);
+        else _coord.PauseManual();
+    }
+
+    private async void HandleTrayWarmupOrUnload()
+    {
+        var snap = _coord.GetSnapshot();
+        bool loaded = snap.EngineStatus is EngineStatus.Ready or EngineStatus.Synthesizing;
+        if (loaded) { if (snap.CanUnloadEngine) await _client.UnloadAsync(); }
+        else await _client.WarmupAsync();
+    }
+
+    private void OnGlobalHotkeyPressed(HotkeyAction action)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            switch (action)
+            {
+                case HotkeyAction.QuickInput: _quickInput.Toggle(); break;
+                case HotkeyAction.SkipCurrent: _ = _coord.SkipCurrentAsync(); break;
+                case HotkeyAction.StopAll: _ = _coord.StopAllAsync(); break;
+                case HotkeyAction.PauseResume: _coord.ToggleManualPauseFromHotkey(); break;
+            }
+        });
+    }
+
+    private async void UiTimer_Tick(object? sender, object e)
+    {
+        _tickCount++;
+        if (_tickCount % 6 == 0)
+        {
+            try { _lastCoreStatus = await _client.GetStatusAsync(); } catch { }
+        }
+        RenderSnapshot(_coord.GetSnapshot());
+    }
+
+    private void RenderSnapshot(QueueSnapshot snap)
+    {
+        string engLabel = MapEngineText(snap.EngineStatus);
+        string prov = string.IsNullOrEmpty(snap.ExecutionProvider) ? "" : $" · {snap.ExecutionProvider}";
+        HomeEngineStatusText.Text = $"引擎：{engLabel}{prov}";
+        HomeFirstChunkText.Text = snap.LastFirstChunkMs > 0 ? $"{snap.LastFirstChunkMs:F0} ms" : "—";
+        HomeVramText.Text = _lastCoreStatus != null && _lastCoreStatus.VramTotalMb > 0
+            ? $"{_lastCoreStatus.VramUsedMb} / {_lastCoreStatus.VramTotalMb} MiB" : "—";
+
+        if (snap.PauseReasons.HasFault())
+        {
+            HomeAlertBar.Severity = InfoBarSeverity.Error;
+            HomeAlertBar.Title = "异常暂停";
+            HomeAlertBar.Message = $"{snap.PauseReasons.ToDisplayText()}。请检查设备或显存后点击「故障恢复」。";
+            HomeAlertBar.IsOpen = true;
+        }
+        else if (snap.IsFallbackToDefault)
+        {
+            HomeAlertBar.Severity = InfoBarSeverity.Warning;
+            HomeAlertBar.Title = "已临时回退到系统默认输出（可能外放）";
+            HomeAlertBar.Message = $"实际输出：{snap.ActiveDeviceName}（首选设备暂不可用，原偏好已保留）";
+            HomeAlertBar.IsOpen = true;
+        }
+        else HomeAlertBar.IsOpen = false;
+
+        string pbState = snap.PauseReasons.IsPaused()
+            ? $"已暂停（{snap.PauseReasons.ToDisplayText()}）"
+            : snap.PlaybackStatus switch
+            {
+                PlaybackStatus.Playing => "播报中",
+                PlaybackStatus.Buffering => "缓冲中",
+                PlaybackStatus.Rebuffering => "正在重新缓冲",
+                PlaybackStatus.Paused => "已暂停",
+                _ => "空闲"
+            };
+        PlaybackStateText.Text = $"{pbState} · 待播 {snap.PendingMessages.Count} / {snap.MaxPendingCapacity}";
+        RecoverBtn.Visibility = snap.PauseReasons.HasFault() ? Visibility.Visible : Visibility.Collapsed;
+        PauseResumeBtn.Content = snap.PauseReasons.HasFlag(PauseReasons.Manual) ? "继续" : "暂停";
+        PauseResumeBtn.IsEnabled = !snap.PauseReasons.HasFault();
+
+        if (snap.CurrentMessage == null)
+        {
+            CurrentText.Text = "当前无正在播报的消息";
+            CurrentTimeText.Text = "";
+            CurrentProgress.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            var cur = snap.CurrentMessage;
+            CurrentText.Text = $"[{cur.Status.ToDisplayText()}] {cur.OriginalText}";
+            double playedSec = cur.PlayedSamples / 48000.0;
+            CurrentProgress.Visibility = Visibility.Visible;
+            if (cur.TotalSamples > 0)
+            {
+                double totalSec = cur.TotalSamples / 48000.0;
+                CurrentProgress.IsIndeterminate = false;
+                CurrentProgress.Value = Math.Clamp(playedSec / Math.Max(0.01, totalSec) * 100.0, 0, 100);
+                CurrentTimeText.Text = $"{playedSec:F1}s / {totalSec:F1}s";
+            }
+            else
+            {
+                CurrentProgress.IsIndeterminate = true;
+                CurrentTimeText.Text = $"{playedSec:F1}s";
+            }
+        }
+
+        PendingListPanel.Children.Clear();
+        int warnSec = Math.Max(3, _settings.WaitWarningSeconds);
+        for (int i = 0; i < snap.PendingMessages.Count; i++)
+        {
+            var item = snap.PendingMessages[i];
+            bool waitingLong = (DateTimeOffset.Now - item.AcceptedAt).TotalSeconds >= warnSec;
+            PendingListPanel.Children.Add(BuildPendingRow(item, i == 0, waitingLong));
+        }
+
+        EngModelText.Text = $"模型包：{(string.IsNullOrEmpty(snap.ModelPackId) ? "manbo-v4-fp32" : snap.ModelPackId)}";
+        EngProviderText.Text = $"执行提供程序：{(string.IsNullOrEmpty(snap.ExecutionProvider) ? "—" : snap.ExecutionProvider)}";
+        EngVramDetailText.Text = _lastCoreStatus != null && _lastCoreStatus.VramTotalMb > 0
+            ? $"整卡显存：{_lastCoreStatus.VramUsedMb} / {_lastCoreStatus.VramTotalMb} MiB" : "整卡显存：—";
+        EngPidText.Text = _lastCoreStatus != null
+            ? $"进程：Core PID={_lastCoreStatus.CorePid} · Worker PID={_lastCoreStatus.WorkerPid}" : "进程：—";
+        string fc = snap.LastFirstChunkMs > 0 ? $"{snap.LastFirstChunkMs:F0} ms" : "—";
+        string s2p = snap.LastSendToPlayMs > 0 ? $"{snap.LastSendToPlayMs:F0} ms" : "—";
+        string rtf = snap.LastRtf > 0 ? $"{snap.LastRtf:F2}" : "—";
+        EngMetricsText.Text = $"最近指标：合成首包 {fc} · 发送至起播 {s2p} · RTF {rtf}";
+        EngFaultText.Text = string.IsNullOrEmpty(_lastCoreStatus?.LastError) ? "故障信息：无" : $"故障信息：{_lastCoreStatus.LastError}";
+        EngUnloadBtn.IsEnabled = snap.CanUnloadEngine && snap.EngineStatus is EngineStatus.Ready;
+
+        _tray.UpdateTooltip($"MamboTTS Live · {engLabel} · 待播 {snap.PendingMessages.Count}/{snap.MaxPendingCapacity}");
+        UpdateInputValidation();
+    }
+    private Border BuildPendingRow(SpeechMessage msg, bool isFirst, bool waitingLong)
+    {
+        var grid = new Grid { ColumnSpacing = 8 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        string statusTag = msg.Status.ToDisplayText();
+        if (waitingLong) statusTag += " · 等待较久";
+
+        var info = new StackPanel { Spacing = 2 };
+        info.Children.Add(new TextBlock { Text = msg.OriginalText, TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 13 });
+        info.Children.Add(new TextBlock { Text = $"{statusTag} · {msg.Speed:F2}×", FontSize = 11, Opacity = 0.68 });
+        Grid.SetColumn(info, 0);
+        grid.Children.Add(info);
+
+        var menu = new MenuFlyout();
+        if (!isFirst)
+        {
+            var nextItem = new MenuFlyoutItem { Text = "下一条播" };
+            nextItem.Click += async (_, _) => await _coord.PromoteNextUpAsync(msg.Id);
+            menu.Items.Add(nextItem);
+        }
+        var recallItem = new MenuFlyoutItem { Text = "撤回到输入框" };
+        recallItem.Click += async (_, _) => await RecallPendingWithConfirmAsync(msg.Id);
+        menu.Items.Add(recallItem);
+
+        var moreBtn = new Button { Content = "操作", Flyout = menu, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(moreBtn, 1);
+        grid.Children.Add(moreBtn);
+
+        var cancelBtn = new Button { Content = "取消", VerticalAlignment = VerticalAlignment.Center };
+        cancelBtn.Click += async (_, _) => await _coord.CancelPendingAsync(msg.Id);
+        Grid.SetColumn(cancelBtn, 2);
+        grid.Children.Add(cancelBtn);
+
+        return new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 6, 10, 6),
+            Background = (Microsoft.UI.Xaml.Media.Brush)Microsoft.UI.Xaml.Application.Current.Resources["SubtleFillColorTertiaryBrush"],
+            Child = grid
+        };
+    }
+
+    private async Task RecallPendingWithConfirmAsync(ulong id)
+    {
+        if (!string.IsNullOrWhiteSpace(InputBox.Text))
+        {
+            var dlg = new ContentDialog
+            {
+                Title = "覆盖当前输入框草稿？",
+                Content = "输入框中已有未发送文本，撤回该待播项将覆盖当前草稿。",
+                PrimaryButtonText = "覆盖并撤回",
+                CloseButtonText = "取消",
+                XamlRoot = Content.XamlRoot
+            };
+            if (await dlg.ShowAsync() != ContentDialogResult.Primary) return;
+        }
+        var orig = await _coord.RecallPendingAsync(id);
+        if (orig != null)
+        {
+            InputBox.Text = orig;
+            InputBox.SelectionStart = orig.Length;
+            InputBox.Focus(FocusState.Programmatic);
+        }
+    }
+
+    private void AppTitleBar_PaneToggleRequested(TitleBar sender, object args) => SetSidebarOpen(!_isSidebarOpen);
+
+    private Storyboard? _sidebarAnim;
+
+    private void SetSidebarOpen(bool open)
+    {
+        if (_isSidebarOpen == open) return;
+        _isSidebarOpen = open;
+
+        double curWidth = SidebarPane.ActualWidth > 0 ? SidebarPane.ActualWidth : (open ? 52.0 : 202.0);
+        double targetWidth = open ? 202.0 : 52.0;
+        var labels = new[] { NavLblLive, NavLblHistory, NavLblLexicon, NavLblEngine, NavLblHelp, NavLblSettings };
+
+        _sidebarAnim?.Stop();
+        SidebarPane.Width = curWidth;
+        var sb = new Storyboard();
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+        var widthAnim = new DoubleAnimation
+        {
+            From = curWidth,
+            To = targetWidth,
+            Duration = new Duration(TimeSpan.FromMilliseconds(180)),
+            EasingFunction = ease,
+            EnableDependentAnimation = true
+        };
+        sb.Completed += (_, _) => { SidebarPane.Width = targetWidth; };
+        Storyboard.SetTarget(widthAnim, SidebarPane);
+        Storyboard.SetTargetProperty(widthAnim, "Width");
+        sb.Children.Add(widthAnim);
+
+        if (open)
+        {
+            foreach (var lbl in labels)
+            {
+                lbl.Visibility = Visibility.Visible;
+                lbl.Opacity = 0;
+                var opAnim = new DoubleAnimation
+                {
+                    To = 1.0,
+                    BeginTime = TimeSpan.FromMilliseconds(40),
+                    Duration = new Duration(TimeSpan.FromMilliseconds(140)),
+                    EasingFunction = ease
+                };
+                Storyboard.SetTarget(opAnim, lbl);
+                Storyboard.SetTargetProperty(opAnim, "Opacity");
+                sb.Children.Add(opAnim);
+            }
+        }
+        else
+        {
+            foreach (var lbl in labels)
+            {
+                var opAnim = new DoubleAnimation
+                {
+                    To = 0.0,
+                    Duration = new Duration(TimeSpan.FromMilliseconds(90)),
+                    EasingFunction = ease
+                };
+                Storyboard.SetTarget(opAnim, lbl);
+                Storyboard.SetTargetProperty(opAnim, "Opacity");
+                sb.Children.Add(opAnim);
+            }
+            sb.Completed += (_, _) =>
+            {
+                if (!_isSidebarOpen)
+                {
+                    foreach (var lbl in labels) lbl.Visibility = Visibility.Collapsed;
+                }
+            };
+        }
+
+        _sidebarAnim = sb;
+        sb.Begin();
+    }
+
+    private void MainWindow_SizeChanged(object sender, Microsoft.UI.Xaml.WindowSizeChangedEventArgs args)
+    {
+        if (args.Size.Width < 720 && _isSidebarOpen) SetSidebarOpen(false);
+    }
+
+    private void NavBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is string tag) NavigateTo(tag);
+    }
+
+    private void NavigateTo(string tag)
+    {
+        _activePage = tag;
+        PageLive.Visibility = tag == "live" ? Visibility.Visible : Visibility.Collapsed;
+        PageHistory.Visibility = tag == "history" ? Visibility.Visible : Visibility.Collapsed;
+        PageLexicon.Visibility = tag == "lexicon" ? Visibility.Visible : Visibility.Collapsed;
+        PageEngine.Visibility = tag == "engine" ? Visibility.Visible : Visibility.Collapsed;
+        PageHelp.Visibility = tag == "help" ? Visibility.Visible : Visibility.Collapsed;
+        PageSettings.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed;
+        AppTitleBar.Subtitle = tag switch
+        {
+            "live" => "实时播报",
+            "history" => "历史记录",
+            "lexicon" => "发音词典",
+            "engine" => "引擎状态",
+            "help" => "帮助与关于",
+            "settings" => "设置",
+            _ => ""
+        };
+
+        var activeBg = (Microsoft.UI.Xaml.Media.Brush)Microsoft.UI.Xaml.Application.Current.Resources["SubtleFillColorSecondaryBrush"];
+        var transparent = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        NavBtnLive.Background = tag == "live" ? activeBg : transparent;
+        NavBtnHistory.Background = tag == "history" ? activeBg : transparent;
+        NavBtnLexicon.Background = tag == "lexicon" ? activeBg : transparent;
+        NavBtnEngine.Background = tag == "engine" ? activeBg : transparent;
+        NavBtnHelp.Background = tag == "help" ? activeBg : transparent;
+        NavBtnSettings.Background = tag == "settings" ? activeBg : transparent;
+
+        if (tag == "history") RefreshHistoryList();
+        if (tag == "lexicon") RefreshLexiconList();
+    }
+
+    private void OpenDataDirBtn_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dir = AppPaths.DataRootDir;
+            Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = dir, UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    private void HomeEngineStatusLink_Click(object sender, RoutedEventArgs e) => NavigateTo("engine");
+    private void InputBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateInputValidation();
+
+    private void UpdateInputValidation()
+    {
+        string text = InputBox.Text.Trim();
+        int g = GraphemeHelper.CountGraphemes(text);
+        int max = _settings.MaxGraphemeLength;
+        bool over = g > max;
+        bool empty = string.IsNullOrEmpty(text);
+        InputHintText.Text = over
+            ? $"超出上限：{g} / {max} 字（不自动截断，请删减后再发）"
+            : $"{g} / {max} 字 · Enter 发送 · Shift+Enter 换行";
+        SendBtn.IsEnabled = !empty && !over;
+    }
+
+    private async void InputBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter)
+        {
+            var shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
+            if (!shift) { e.Handled = true; await SendFromMainInputAsync(); }
+        }
+    }
+
+    private async void SendBtn_Click(object sender, RoutedEventArgs e) => await SendFromMainInputAsync();
+
+    private async Task SendFromMainInputAsync()
+    {
+        var text = InputBox.Text.Trim();
+        if (string.IsNullOrEmpty(text)) return;
+        var res = await _coord.SubmitAsync(text);
+        if (!res.Accepted) { InputHintText.Text = res.ErrorReason; ShowToast(res.ErrorReason, true); return; }
+        InputBox.Text = "";
+        UpdateInputValidation();
+    }
+
+    private void QuickInputTestBtn_Click(object sender, RoutedEventArgs e) => _quickInput.Toggle();
+    private void PauseResumeBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_coord.GetSnapshot().PauseReasons.HasFlag(PauseReasons.Manual)) _coord.TryResumeManual(false);
+        else _coord.PauseManual();
+    }
+    private async void SkipBtn_Click(object sender, RoutedEventArgs e) => await _coord.SkipCurrentAsync();
+    private async void StopAllBtn_Click(object sender, RoutedEventArgs e) => await _coord.StopAllAsync();
+    private async void WarmupBtn_Click(object sender, RoutedEventArgs e) => await _client.WarmupAsync();
+    private async void UnloadBtn_Click(object sender, RoutedEventArgs e) => await _client.UnloadAsync();
+    private async void RecoverBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var (ok, msg) = await _coord.RecoverFromFaultAsync();
+        ShowToast(msg, !ok);
+    }
+
+    private bool _syncingAudioUi;
+
+    private void LoadDevices()
+    {
+        _syncingAudioUi = true;
+        try
+        {
+            _devices = _player.EnumerateOutputDevices();
+            var names = _devices.Select(d => d.Name).ToList();
+            DeviceCombo.ItemsSource = names;
+            SetDeviceCombo.ItemsSource = names;
+            int idx = 0;
+            if (!string.IsNullOrEmpty(_settings.PreferredDeviceId))
+            {
+                int found = _devices.ToList().FindIndex(d => d.Id == _settings.PreferredDeviceId);
+                if (found >= 0) idx = found;
+            }
+            DeviceCombo.SelectedIndex = idx;
+            SetDeviceCombo.SelectedIndex = idx;
+            UpdateAudioRouteHint();
+        }
+        finally { _syncingAudioUi = false; }
+    }
+
+    private void RefreshDevicesBtn_Click(object sender, RoutedEventArgs e) => LoadDevices();
+
+    private void DeviceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) => ApplyDeviceSelection(DeviceCombo.SelectedIndex);
+    private void SetDeviceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) => ApplyDeviceSelection(SetDeviceCombo.SelectedIndex);
+
+    private void ApplyDeviceSelection(int idx)
+    {
+        if (_isLoadingUi || _syncingAudioUi) return;
+        if (idx < 0 || idx >= _devices.Count) return;
+        var dev = _devices[idx];
+        _syncingAudioUi = true;
+        try
+        {
+            if (_player.SelectDevice(dev.Id))
+            {
+                _settings.PreferredDeviceId = dev.Id;
+                _settingsStore.Save(_settings);
+                DeviceCombo.SelectedIndex = idx;
+                SetDeviceCombo.SelectedIndex = idx;
+                UpdateAudioRouteHint();
+            }
+            else
+            {
+                ShowToast($"无法打开设备：{dev.Name}，已保留原输出", true);
+            }
+        }
+        finally { _syncingAudioUi = false; }
+    }
+
+    private void UpdateAudioRouteHint()
+    {
+        if (SetAudioRouteHint == null) return;
+        string fb = _player.IsFallbackToDefault ? "（已临时回退到系统默认，可能外放）" : "";
+        SetAudioRouteHint.Text = $"当前实际输出：{_player.ActiveDeviceName}{fb}";
+    }
+
+    private void SpeedSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e) => ApplySpeedValue(e.NewValue);
+    private void SetSpeedSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e) => ApplySpeedValue(e.NewValue);
+
+    private void ApplySpeedValue(double val)
+    {
+        if (SpeedText != null) SpeedText.Text = $"{val:F2}×";
+        if (SetSpeedText != null) SetSpeedText.Text = $"{val:F2}×";
+        if (_isLoadingUi || _syncingAudioUi) return;
+        _syncingAudioUi = true;
+        try
+        {
+            if (Math.Abs(SpeedSlider.Value - val) > 0.001) SpeedSlider.Value = val;
+            if (Math.Abs(SetSpeedSlider.Value - val) > 0.001) SetSpeedSlider.Value = val;
+            _settings.Speed = (float)Math.Round(val, 2);
+            _settingsStore.Save(_settings);
+        }
+        finally { _syncingAudioUi = false; }
+    }
+
+    private void VolumeSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e) => ApplyVolumeValue(e.NewValue);
+    private void SetVolumeSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e) => ApplyVolumeValue(e.NewValue);
+
+    private void ApplyVolumeValue(double val)
+    {
+        if (VolumeText != null) VolumeText.Text = $"{(int)val}%";
+        if (SetVolumeText != null) SetVolumeText.Text = $"{(int)val}%";
+        _player.Volume = (float)(val / 100.0);
+        if (_isLoadingUi || _syncingAudioUi) return;
+        _syncingAudioUi = true;
+        try
+        {
+            if (Math.Abs(VolumeSlider.Value - val) > 0.1) VolumeSlider.Value = val;
+            if (Math.Abs(SetVolumeSlider.Value - val) > 0.1) SetVolumeSlider.Value = val;
+            _settings.Volume = _player.Volume;
+            _settingsStore.Save(_settings);
+        }
+        finally { _syncingAudioUi = false; }
+    }
+
+    private void HistoryFilter_Changed(object sender, object e) { if (!_isLoadingUi) RefreshHistoryList(); }
+
+    private void RefreshHistoryList()
+    {
+        if (HistoryListPanel == null) return;
+        string? q = HistorySearchBox?.Text;
+        int? days = null;
+        if (HistoryDaysCombo?.SelectedItem is ComboBoxItem dItem && int.TryParse(dItem.Tag?.ToString(), out int dVal) && dVal > 0) days = dVal;
+        MessageStatus? st = null;
+        if (HistoryStatusCombo?.SelectedItem is ComboBoxItem sItem && int.TryParse(sItem.Tag?.ToString(), out int sVal) && sVal >= 0) st = (MessageStatus)sVal;
+
+        var rows = _sqlite.Query(q, st, days, 200);
+        HistoryListPanel.Children.Clear();
+        if (rows.Count == 0)
+        {
+            HistoryListPanel.Children.Add(new TextBlock { Text = "暂无匹配的历史记录", Opacity = 0.65, Margin = new Thickness(4) });
+            return;
+        }
+        foreach (var r in rows) HistoryListPanel.Children.Add(BuildHistoryRow(r));
+    }
+
+    private Border BuildHistoryRow(HistoryRecord r)
+    {
+        var grid = new Grid { ColumnSpacing = 8 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        string meta = $"{r.AcceptedAt:MM-dd HH:mm:ss} · {r.Status.ToDisplayText()}" +
+                      (r.PartiallyPlayed && r.Status != MessageStatus.Completed ? "（部分播出）" : "") +
+                      $" · {r.Speed:F2}×";
+        var info = new StackPanel { Spacing = 2 };
+        info.Children.Add(new TextBlock { Text = r.OriginalText, TextWrapping = TextWrapping.Wrap, FontSize = 13 });
+        info.Children.Add(new TextBlock { Text = meta, FontSize = 11, Opacity = 0.68 });
+        Grid.SetColumn(info, 0);
+        grid.Children.Add(info);
+
+        var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        var fillBtn = new Button { Content = "回填" };
+        fillBtn.Click += (_, _) => { InputBox.Text = r.OriginalText; NavigateTo("live"); InputBox.Focus(FocusState.Programmatic); };
+        var resendBtn = new Button { Content = "重发" };
+        resendBtn.Click += async (_, _) =>
+        {
+            var res = await _coord.SubmitAsync(r.OriginalText);
+            if (!res.Accepted) ShowToast(res.ErrorReason, true);
+            else NavigateTo("live");
+        };
+        var copyBtn = new Button { Content = "复制" };
+        copyBtn.Click += (_, _) => { var dp = new DataPackage(); dp.SetText(r.OriginalText); Clipboard.SetContent(dp); };
+        var delBtn = new Button { Content = "删除" };
+        delBtn.Click += (_, _) => { _sqlite.Delete(r.Id); RefreshHistoryList(); };
+        btns.Children.Add(fillBtn); btns.Children.Add(resendBtn); btns.Children.Add(copyBtn); btns.Children.Add(delBtn);
+        Grid.SetColumn(btns, 1);
+        grid.Children.Add(btns);
+
+        return new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 8, 10, 8),
+            Background = (Microsoft.UI.Xaml.Media.Brush)Microsoft.UI.Xaml.Application.Current.Resources["CardBackgroundFillColorDefaultBrush"],
+            BorderBrush = (Microsoft.UI.Xaml.Media.Brush)Microsoft.UI.Xaml.Application.Current.Resources["CardStrokeColorDefaultBrush"],
+            BorderThickness = new Thickness(1),
+            Child = grid
+        };
+    }
+
+    private async void ClearHistoryBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new ContentDialog
+        {
+            Title = "清空全部历史记录？",
+            Content = "此操作不可撤销，不会影响当前正在播报的队列。",
+            PrimaryButtonText = "确认清空",
+            CloseButtonText = "取消",
+            XamlRoot = Content.XamlRoot
+        };
+        if (await dlg.ShowAsync() == ContentDialogResult.Primary) { _sqlite.ClearAll(); RefreshHistoryList(); }
+    }
+
+    private void AddLexiconBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var src = LexSourceBox.Text.Trim();
+        var rd = LexReadingBox.Text.Trim();
+        if (string.IsNullOrEmpty(src) || string.IsNullOrEmpty(rd)) return;
+        _sqlite.Upsert(0, src, rd);
+        LexSourceBox.Text = "";
+        LexReadingBox.Text = "";
+        RefreshLexiconList();
+    }
+
+    private void RefreshLexiconList()
+    {
+        if (LexiconListPanel == null) return;
+        var items = _sqlite.GetAll();
+        LexiconListPanel.Children.Clear();
+        if (items.Count == 0)
+        {
+            LexiconListPanel.Children.Add(new TextBlock { Text = "暂无词典条目（例如添加 UE5 → 虚幻引擎五）", Opacity = 0.65, Margin = new Thickness(4) });
+            return;
+        }
+        foreach (var item in items)
+        {
+            var grid = new Grid { ColumnSpacing = 8 };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var tb = new TextBlock { Text = $"{item.SourceTerm}  →  {item.ReadingText}", VerticalAlignment = VerticalAlignment.Center, FontSize = 13 };
+            Grid.SetColumn(tb, 0);
+            grid.Children.Add(tb);
+            var del = new Button { Content = "删除" };
+            del.Click += (_, _) => { ((ILexiconStore)_sqlite).Delete(item.Id); RefreshLexiconList(); };
+            Grid.SetColumn(del, 1);
+            grid.Children.Add(del);
+            LexiconListPanel.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 6, 10, 6),
+                Background = (Microsoft.UI.Xaml.Media.Brush)Microsoft.UI.Xaml.Application.Current.Resources["CardBackgroundFillColorDefaultBrush"],
+                BorderBrush = (Microsoft.UI.Xaml.Media.Brush)Microsoft.UI.Xaml.Application.Current.Resources["CardStrokeColorDefaultBrush"],
+                BorderThickness = new Thickness(1),
+                Child = grid
+            });
+        }
+    }
+
+    private void ApplySettingsToUi()
+    {
+        SpeedSlider.Value = Math.Clamp(_settings.Speed, 0.10, 3.00);
+        SetSpeedSlider.Value = SpeedSlider.Value;
+        SetSpeedText.Text = $"{_settings.Speed:F2}×";
+        SpeedText.Text = $"{_settings.Speed:F2}×";
+        VolumeSlider.Value = Math.Round(Math.Clamp(_settings.Volume, 0f, 1f) * 100);
+        SetVolumeSlider.Value = VolumeSlider.Value;
+        SetVolumeText.Text = $"{(int)VolumeSlider.Value}%";
+        VolumeText.Text = $"{(int)VolumeSlider.Value}%";
+
+        SetLaunchAtLogin.IsOn = _settings.LaunchAtLogin;
+        SetMinimizeOnClose.IsOn = _settings.MinimizeToTrayOnClose;
+        SetThemeCombo.SelectedIndex = _settings.Theme switch { AppThemeMode.Light => 1, AppThemeMode.Dark => 2, _ => 0 };
+        ApplyTheme(_settings.Theme);
+
+        SetStepsCombo.SelectedIndex = _settings.SampleSteps switch { 8 => 0, 32 => 2, _ => 1 };
+        SetHkQuickInput.Text = _settings.QuickInputHotkey;
+        SetHkSkip.Text = _settings.SkipHotkey;
+        SetHkStopAll.Text = _settings.StopAllHotkey;
+        SetHkPause.Text = _settings.PauseResumeHotkey;
+        SetOverlaySendMode.SelectedIndex = _settings.OverlaySendMode == "CtrlEnterToSend" ? 1 : 0;
+        SetOverlayHistoryBrowse.IsOn = _settings.OverlayHistoryBrowseEnabled;
+        SetOverlayEscToHide.IsOn = _settings.OverlayEscToHide;
+
+        SetOverlayMargin.Value = Math.Clamp(_settings.OverlayBottomMarginDip, 16, 300);
+        SetQueueCap.Value = _settings.MaxPendingCapacity;
+        SetMaxLen.Value = _settings.MaxGraphemeLength;
+        SetWaitWarn.Value = _settings.WaitWarningSeconds;
+        SetShowToast.IsOn = _settings.ShowToastOverlay;
+        SetPlayErrorSound.IsOn = _settings.PlayErrorSound;
+        AboutDataDirText.Text = $"数据目录：{AppPaths.DataRootDir}";
+        AboutModeText.Text = AppPaths.IsPortable ? "运行模式：便携绿色版（检测到 portable.flag）" : "运行模式：标准安装版";
+        SetAutoCheckUpdates.IsOn = _settings.AutoCheckUpdates;
+        SetUpdateRepo.Text = _settings.UpdateRepo;
+    }
+
+    private void SettingsChanged(object sender, object e)
+    {
+        if (_isLoadingUi) return;
+        _settings.LaunchAtLogin = SetLaunchAtLogin.IsOn;
+        ApplyLaunchAtLoginRegistry(_settings.LaunchAtLogin);
+        _settings.MinimizeToTrayOnClose = SetMinimizeOnClose.IsOn;
+        _settings.Theme = SetThemeCombo.SelectedIndex switch { 1 => AppThemeMode.Light, 2 => AppThemeMode.Dark, _ => AppThemeMode.System };
+        ApplyTheme(_settings.Theme);
+        _settings.SampleSteps = SetStepsCombo.SelectedIndex switch { 0 => 8, 2 => 32, _ => 16 };
+        _settings.ShowToastOverlay = SetShowToast.IsOn;
+        _settings.PlayErrorSound = SetPlayErrorSound.IsOn;
+        _settings.OverlaySendMode = SetOverlaySendMode.SelectedIndex == 1 ? "CtrlEnterToSend" : "EnterToSend";
+        _settings.OverlayHistoryBrowseEnabled = SetOverlayHistoryBrowse.IsOn;
+        _settings.OverlayEscToHide = SetOverlayEscToHide.IsOn;
+        _settings.AutoCheckUpdates = SetAutoCheckUpdates.IsOn;
+        _settings.UpdateRepo = SetUpdateRepo.Text.Trim();
+        _settingsStore.Save(_settings);
+    }
+
+    private void NumberSettingsChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (_isLoadingUi || double.IsNaN(args.NewValue)) return;
+        _settings.MaxPendingCapacity = Math.Clamp((int)SetQueueCap.Value, 1, 20);
+        _settings.MaxGraphemeLength = Math.Clamp((int)SetMaxLen.Value, 10, 500);
+        _settings.WaitWarningSeconds = Math.Clamp((int)SetWaitWarn.Value, 3, 60);
+        _settings.OverlayBottomMarginDip = Math.Clamp((int)SetOverlayMargin.Value, 16, 300);
+        _settingsStore.Save(_settings);
+        UpdateInputValidation();
+    }
+
+    private void ApplyHotkeysBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.QuickInputHotkey = SetHkQuickInput.Text.Trim();
+        _settings.SkipHotkey = SetHkSkip.Text.Trim();
+        _settings.StopAllHotkey = SetHkStopAll.Text.Trim();
+        _settings.PauseResumeHotkey = SetHkPause.Text.Trim();
+        ApplyHotkeysFromSettings();
+        _settingsStore.Save(_settings);
+    }
+
+    private void ApplyHotkeysFromSettings()
+    {
+        SetHkQuickInputSt.Text = FormatHkStatus(_hotkeys.Bind(HotkeyAction.QuickInput, _settings.QuickInputHotkey));
+        SetHkSkipSt.Text = FormatHkStatus(_hotkeys.Bind(HotkeyAction.SkipCurrent, _settings.SkipHotkey));
+        SetHkStopAllSt.Text = FormatHkStatus(_hotkeys.Bind(HotkeyAction.StopAll, _settings.StopAllHotkey));
+        SetHkPauseSt.Text = FormatHkStatus(_hotkeys.Bind(HotkeyAction.PauseResume, _settings.PauseResumeHotkey));
+    }
+
+    private static string FormatHkStatus(HotkeyStatus st)
+    {
+        if (!string.IsNullOrEmpty(st.Error)) return $"冲突/无效：{st.Error}";
+        if (string.IsNullOrEmpty(st.Binding)) return "未绑定";
+        return st.Registered ? "已注册" : "未生效";
+    }
+
+    private void ApplyTheme(AppThemeMode mode)
+    {
+        if (Content is FrameworkElement fe)
+        {
+            fe.RequestedTheme = mode switch { AppThemeMode.Light => ElementTheme.Light, AppThemeMode.Dark => ElementTheme.Dark, _ => ElementTheme.Default };
+            _quickInput?.ApplyTheme(mode);
+        }
+    }
+
+    private static void ApplyLaunchAtLoginRegistry(bool enabled)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
+            if (key == null) return;
+            const string name = "MamboTTSLive";
+            if (enabled) { var exe = Environment.ProcessPath; if (!string.IsNullOrEmpty(exe)) key.SetValue(name, $"\"{exe}\" --minimized"); }
+            else key.DeleteValue(name, throwOnMissingValue: false);
+        }
+        catch { }
+    }
+
+    private static string MapEngineText(EngineStatus st) => st switch
+    {
+        EngineStatus.Unloaded => "未加载",
+        EngineStatus.WarmingUp => "预热中",
+        EngineStatus.Ready => "就绪",
+        EngineStatus.Synthesizing => "合成中",
+        EngineStatus.Unloading => "释放中",
+        EngineStatus.Fault => "故障",
+        _ => st.ToString()
+    };
+
+    private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (!_isExiting && _settings.MinimizeToTrayOnClose) { args.Cancel = true; AppWindow.Hide(); return; }
+        if (!_isExiting) { args.Cancel = true; _ = ExitApplicationAsync(); }
+    }
+
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    private async Task ExitApplicationAsync()
+    {
+        if (_isExiting) return;
+        _isExiting = true;
+        _uiTimer.Stop();
+        try { await _coord.StopAllAsync(); } catch { }
+        _hotkeys.Dispose();
+        _tray.Dispose();
+        _toast.Dispose();
+        _quickInput.Dispose();
+        _player.Dispose();
+        await _client.DisposeAsync();
+        _singleInstance.Dispose();
+        Close();
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+

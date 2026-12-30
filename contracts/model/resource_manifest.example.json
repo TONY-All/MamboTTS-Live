@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "updated_at": "2026-12-30T00:00:00Z",
+  "notes": "Phase 1 split resource manifest for MamboTTS Live. Shared v4 base models live in models/shared-v4/ and voice packs live in models/voices/<voice_id>/.",
+  "shared_base": {
+    "id": "shared-v4",
+    "version": "1.0.0",
+    "target_subdir": "models/shared-v4",
+    "url": "https://example.com/releases/mambotts-shared-v4.zip",
+    "sha256": "REPLACE_WITH_64_HEX_SHA256"
+  },
+  "model_pack": {
+    "id": "manbo-v4-split-p1",
+    "voice_id": "manbo",
+    "version": "1.0.0",
+    "target_subdir": "models/voices/manbo",
+    "url": "https://example.com/releases/mambotts-voice-manbo-v4.zip",
+    "sha256": "REPLACE_WITH_64_HEX_SHA256"
+  },
+  "runtime": {
+    "id": "ort-1.19.2-cuda12-win-x64",
+    "version": "1.19.2",
+    "url": "https://example.com/releases/mambotts-ort-cuda12-win-x64.zip",
+    "sha256": "REPLACE_WITH_64_HEX_SHA256"
+  }
+}

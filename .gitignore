@@ -1,0 +1,40 @@
+# Model weights, reference audio, and generated packs (NEVER commit)
+models/**
+!models/.gitkeep
+*.pth
+*.ckpt
+*.onnx
+*.onnx.data
+*.safetensors
+*.wav
+*.ogg
+*.mp3
+*.pcm
+*.bin
+*.npz
+*.npy
+
+# Local build, test, and benchmark artifacts
+artifacts/
+out/
+bin/
+obj/
+*.user
+*.suo
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Python virtual environments and caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
