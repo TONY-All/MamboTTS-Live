@@ -549,7 +549,8 @@ public sealed partial class MainWindow : Window
                 SetUpdateStatusDisplay("正在检查 GitHub Releases...", infoBrush);
             }
         });
-        var res = await UpdateCheckerService.CheckGitHubReleaseAsync(_settings.UpdateRepo);
+        string repo = string.IsNullOrWhiteSpace(_settings.UpdateRepo) ? "TONY-All/MamboTTS-Live" : _settings.UpdateRepo;
+        var res = await UpdateCheckerService.CheckGitHubReleaseAsync(repo);
         DispatcherQueue.TryEnqueue(async () =>
         {
             CheckUpdateBtn.IsEnabled = true;
@@ -1324,7 +1325,6 @@ public sealed partial class MainWindow : Window
         AboutDataDirText.Text = $"数据目录：{AppPaths.DataRootDir}";
         AboutModeText.Text = AppPaths.IsPortable ? "运行模式：便携绿色版（检测到 portable.flag）" : "运行模式：标准安装版";
         SetAutoCheckUpdates.IsOn = _settings.AutoCheckUpdates;
-        SetUpdateRepo.Text = _settings.UpdateRepo;
     }
 
     private void SettingsChanged(object sender, object e)
@@ -1342,7 +1342,6 @@ public sealed partial class MainWindow : Window
         _settings.OverlayHistoryBrowseEnabled = SetOverlayHistoryBrowse.IsOn;
         _settings.OverlayEscToHide = SetOverlayEscToHide.IsOn;
         _settings.AutoCheckUpdates = SetAutoCheckUpdates.IsOn;
-        _settings.UpdateRepo = SetUpdateRepo.Text.Trim();
         _settingsStore.Save(_settings);
     }
 
