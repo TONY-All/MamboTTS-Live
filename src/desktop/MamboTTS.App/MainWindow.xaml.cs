@@ -3,6 +3,7 @@ using MamboTTS.Application;
 using MamboTTS.Audio;
 using MamboTTS.Domain;
 using MamboTTS.Infrastructure.Ipc;
+using MamboTTS.Infrastructure.Logging;
 using MamboTTS.Infrastructure.Persistence;
 using MamboTTS.Infrastructure.Updates;
 using Windows.Storage.Pickers;
@@ -84,7 +85,7 @@ public sealed partial class MainWindow : Window
             () => _coord.GetSnapshot().PauseReasons,
             () => _coord.GetSnapshot().EngineStatus,
             () => _sqlite.Query(limit: 30),
-            text => _coord.SubmitAsync(text),
+            text => { AppLogger.LogSynthesisText("quick_overlay", text); return _coord.SubmitAsync(text); },
             ShowToast);
 
         _hotkeys = new GlobalHotkeyService(_hwnd);
@@ -145,10 +146,12 @@ public sealed partial class MainWindow : Window
             await _client.ReconfigureAndStartAsync(BuildCoreOptions());
             if (autoWarmup) await _client.WarmupAsync();
             _lastCoreStatus = await _client.GetStatusAsync();
+            AppLogger.Info("Engine", $"Core ready: provider={_lastCoreStatus.ExecutionProvider} pack={_lastCoreStatus.ModelPackId}");
             DispatcherQueue.TryEnqueue(() => RenderSnapshot(_coord.GetSnapshot()));
         }
         catch (Exception ex)
         {
+            AppLogger.Error("Engine", "Core start/warmup failed", ex);
             DispatcherQueue.TryEnqueue(() =>
             {
                 HomeEngineStatusText.Text = $"引擎启动失败：{ex.Message}";
@@ -1102,6 +1105,42 @@ public sealed partial class MainWindow : Window
         catch { }
     }
 
+    private void OpenLogsDirBtn_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dir = AppPaths.LogsDir;
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = dir, UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    private async void ExportSanitizedLogsBtn_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new FileSavePicker
+            {
+                SuggestedStartLocation = PickerLocationId.Desktop,
+                SuggestedFileName = $"MamboTTS-Live-logs-{DateTime.Now:yyyyMMdd-HHmmss}"
+            };
+            picker.FileTypeChoices.Add("ZIP 脱敏日志包", new List<string> { ".zip" });
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, _hwnd);
+            var file = await picker.PickSaveFileAsync();
+            if (file == null) return;
+
+            string envSummary = $"ExecutionDevice={_settings.ExecutionDevice}\nSampleSteps={_settings.SampleSteps}\nCpuThreads={_settings.CpuThreads}\nProvider={_lastCoreStatus?.ExecutionProvider ?? "N/A"}\nResourcesReady={_resCheck.IsReady}";
+            AppLogger.ExportSanitizedLogsZip(file.Path, envSummary);
+            AppLogger.Info("Logs", $"Exported sanitized log bundle to {file.Path}");
+            ShowToast($"已导出脱敏日志：{Path.GetFileName(file.Path)}", false);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Logs", "Export sanitized logs failed", ex);
+            ShowToast($"导出日志失败：{ex.Message}", true);
+        }
+    }
+
     private void HomeEngineStatusLink_Click(object sender, RoutedEventArgs e) => NavigateTo("engine");
     private void InputBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateInputValidation();
 
@@ -1133,8 +1172,15 @@ public sealed partial class MainWindow : Window
     {
         var text = InputBox.Text.Trim();
         if (string.IsNullOrEmpty(text)) return;
+        AppLogger.LogSynthesisText("main_input", text);
         var res = await _coord.SubmitAsync(text);
-        if (!res.Accepted) { InputHintText.Text = res.ErrorReason; ShowToast(res.ErrorReason, true); return; }
+        if (!res.Accepted)
+        {
+            AppLogger.Warn("Synth", $"Rejected: {res.ErrorReason}");
+            InputHintText.Text = res.ErrorReason;
+            ShowToast(res.ErrorReason, true);
+            return;
+        }
         InputBox.Text = "";
         UpdateInputValidation();
     }

@@ -53,6 +53,15 @@ public static class AppPaths
 
     public static string SettingsPath => Path.Combine(DataRootDir, "settings.json");
     public static string DatabasePath => Path.Combine(DataRootDir, "mambo_live.db");
+    public static string LogsDir
+    {
+        get
+        {
+            var dir = Path.Combine(DataRootDir, "logs");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+    }
 
     public static string DefaultResourceRootDir => PortableRootDir
         ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MamboTTS-Live");

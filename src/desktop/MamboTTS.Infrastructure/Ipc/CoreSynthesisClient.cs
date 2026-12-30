@@ -6,6 +6,7 @@ using Grpc.Net.Client;
 using MamboTTS.Application;
 using MamboTTS.Domain;
 using MamboTTS.Infrastructure.Ipc.Pb;
+using MamboTTS.Infrastructure.Logging;
 
 namespace MamboTTS.Infrastructure.Ipc;
 
@@ -134,9 +135,16 @@ public sealed class CoreSynthesisClient : ISynthesisClient
             Arguments = args,
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
             WorkingDirectory = Path.GetDirectoryName(coreExe) ?? AppContext.BaseDirectory
         };
+        AppLogger.Info("CoreClient", $"Launching MamboCore: cuda={_options.UseCuda} steps={_options.SampleSteps} cpuThreads={_options.CpuThreads} pack={_options.PackDir}");
         _coreProcess = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {coreExe}");
+        _coreProcess.ErrorDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) AppLogger.WriteCore(e.Data); };
+        _coreProcess.OutputDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) AppLogger.WriteCore(e.Data); };
+        _coreProcess.BeginErrorReadLine();
+        _coreProcess.BeginOutputReadLine();
         if (_jobHandle != IntPtr.Zero)
         {
             AssignProcessToJobObject(_jobHandle, _coreProcess.Handle);

@@ -1,5 +1,6 @@
 using MamboTTS.Application;
 using MamboTTS.Domain;
+using MamboTTS.Infrastructure.Logging;
 using MamboTTS.Infrastructure.Persistence;
 using MamboTTS.Infrastructure.Updates;
 
@@ -148,6 +149,16 @@ Console.WriteLine("\nALL M6 AUTOMATED REGRESSION TESTS PASSED!");
         try { Directory.Delete(tmpResDir, true); } catch { }
     }
     Console.WriteLine("[PASS] M7 defaults, UpdateChecker, SHA-256 & ResourceValidation");
+
+    string sampleLog = "[2026-12-30] [INFO] [Synth] source=main len=6 [TEXT]绝密聊天正文[/TEXT]\n" +
+                       @"Path=C:\Users\Alice\AppData\Local\MamboTTS-Live\models Bearer ghp_1234567890abcdef";
+    string sanitized = AppLogger.SanitizeLogContent(sampleLog);
+    Assert(!sanitized.Contains("绝密聊天正文"), "Synthesis text must be redacted on export");
+    Assert(sanitized.Contains("[TEXT]<REDACTED len=6>[/TEXT]"), "Redacted length placeholder expected");
+    Assert(!sanitized.Contains("Alice"), "Windows username path must be redacted");
+    Assert(sanitized.Contains(@"C:\Users\<USER>\AppData"), "Redacted user path expected");
+    Assert(!sanitized.Contains("ghp_1234567890abcdef"), "Bearer token must be redacted");
+    Console.WriteLine("[PASS] AppLogger sanitization (text, user path, secrets)");
 }
 Console.WriteLine("ALL M6 + M7 AUTOMATED REGRESSION TESTS PASSED!");
 
