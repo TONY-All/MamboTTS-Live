@@ -123,9 +123,10 @@ func main() {
 				start := time.Now()
 				var firstChunkMs float64
 				var seq uint32
+				var clauseCount int
 				const chunkSamples = 12000 // 250ms per PCM frame at 48kHz
 
-				totalSamples, err := e.Synthesize(task.ctx, task.cmd.Text, task.cmd.Speed, 0, func(pcm []float32, firstSample uint64) error {
+				totalSamples, err := e.SynthesizeWithProfile(task.ctx, task.cmd.Text, task.cmd.Speed, 0, func(pcm []float32, firstSample uint64) error {
 					if firstChunkMs == 0 {
 						firstChunkMs = float64(time.Since(start).Microseconds()) / 1000.0
 					}
@@ -158,6 +159,24 @@ func main() {
 						seq++
 					}
 					return nil
+				}, func(prof inference.ClauseProfile) {
+					clauseCount = prof.TotalClauses
+					payload := struct {
+						Type      string `json:"type"`
+						MessageID uint64 `json:"msg_id"`
+						Attempt   uint32 `json:"attempt"`
+						Provider  string `json:"provider"`
+						inference.ClauseProfile
+					}{
+						Type:          "clause",
+						MessageID:     task.cmd.MessageID,
+						Attempt:       task.cmd.Attempt,
+						Provider:      e.ExecutionProvider(),
+						ClauseProfile: prof,
+					}
+					if b, jerr := json.Marshal(payload); jerr == nil {
+						fmt.Fprintf(os.Stderr, "[VERBOSE][PERF] %s\n", string(b))
+					}
 				})
 
 				if err != nil {
@@ -185,6 +204,27 @@ func main() {
 					continue
 				}
 
+				totalSynthMs := float64(time.Since(start).Microseconds()) / 1000.0
+				audioSec := float64(totalSamples) / float64(e.SampleRate())
+				rtf := 0.0
+				if audioSec > 0 {
+					rtf = (totalSynthMs / 1000.0) / audioSec
+				}
+				if b, jerr := json.Marshal(map[string]any{
+					"type":           "summary",
+					"msg_id":         task.cmd.MessageID,
+					"attempt":        task.cmd.Attempt,
+					"clauses":        clauseCount,
+					"first_chunk_ms": firstChunkMs,
+					"total_synth_ms": totalSynthMs,
+					"audio_sec":      audioSec,
+					"rtf":            rtf,
+					"pcm_frames":     seq,
+					"provider":       e.ExecutionProvider(),
+				}); jerr == nil {
+					fmt.Fprintf(os.Stderr, "[VERBOSE][PERF] %s\n", string(b))
+				}
+
 				// Send explicit TASK_END empty frame
 				endHdr := ipc.PCMFrameHeader{
 					Flags:       ipc.PCMFlagTaskEnd,
@@ -204,7 +244,7 @@ func main() {
 					Attempt:      task.cmd.Attempt,
 					TotalSamples: totalSamples,
 					FirstChunkMs: firstChunkMs,
-					TotalSynthMs: float64(time.Since(start).Microseconds()) / 1000.0,
+					TotalSynthMs: totalSynthMs,
 					Provider:     e.ExecutionProvider(),
 				})
 			}
@@ -227,6 +267,7 @@ func main() {
 		switch cmd.Cmd {
 		case "warmup":
 			go func() {
+				t0 := time.Now()
 				e, err := ensureEngine()
 				if err != nil {
 					code := int32(pb.ErrorCode_ERROR_CODE_MODEL_INVALID)
@@ -235,6 +276,12 @@ func main() {
 					}
 					_ = conn.SendEvent(ipc.WorkerEvent{Event: "synth_error", ErrorCode: code, Detail: fmt.Sprintf("warmup: %v", err)})
 					return
+				}
+				tLoad := time.Since(t0)
+				if werr := e.Warmup(context.Background()); werr != nil {
+					slog.Warn("silent warmup inference failed (non-fatal)", "err", werr)
+				} else {
+					slog.Info("engine warmed up", "load_ms", tLoad.Milliseconds(), "total_warmup_ms", time.Since(t0).Milliseconds(), "provider", e.ExecutionProvider())
 				}
 				_ = conn.SendEvent(ipc.WorkerEvent{
 					Event:      "ready",

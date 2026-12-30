@@ -38,6 +38,7 @@ type Engine struct {
 	api      *ort.API
 	env      *ort.Env
 	mem      *ort.MemoryInfo
+	cudaMem  *ort.MemoryInfo
 
 	sessRoberta *ort.Session
 	sessPrefill *ort.Session
@@ -137,6 +138,12 @@ func NewEngine(cfg Config) (*Engine, error) {
 		}
 	}
 
+	if e.providersByModel["gpt_prefill.onnx"] == "CUDA" && e.providersByModel["gpt_decode.onnx"] == "CUDA" {
+		if cm, err := e.api.CreateCudaMemoryInfo(0); err == nil {
+			e.cudaMem = cm
+		}
+	}
+
 	switch {
 	case cudaCount == len(loadOrder):
 		e.providerSummary = "CUDAExecutionProvider (all 6 models)"
@@ -218,6 +225,10 @@ func (e *Engine) Close() {
 		e.sessHifiGAN.Close()
 		e.sessHifiGAN = nil
 	}
+	if e.cudaMem != nil {
+		e.cudaMem.Close()
+		e.cudaMem = nil
+	}
 	if e.mem != nil {
 		e.mem.Close()
 		e.mem = nil
@@ -230,8 +241,53 @@ func (e *Engine) Close() {
 
 type ChunkCallback func(pcm []float32, firstSample uint64) error
 
+// ClauseProfile holds detailed per-stage latency metrics for a single synthesized clause.
+type ClauseProfile struct {
+	ClauseIndex  int     `json:"clause"`
+	TotalClauses int     `json:"clauses"`
+	CharCount    int     `json:"chars"`
+	PhoneCount   int     `json:"phones"`
+	ZhSegs       int     `json:"zh_segs"`
+	EnSegs       int     `json:"en_segs"`
+	FrontendMs   float64 `json:"frontend_ms"`
+	RobertaMs    float64 `json:"roberta_ms"`
+	GptPrefillMs float64 `json:"gpt_prefill_ms"`
+	GptDecodeMs  float64 `json:"gpt_decode_ms"`
+	GptSteps     int     `json:"gpt_steps"`
+	EncpMs       float64 `json:"encp_ms"`
+	MelFrames    int     `json:"mel_frames"`
+	CfmMs        float64 `json:"cfm_ms"`
+	CfmChunks    int     `json:"cfm_chunks"`
+	CfmSteps     int     `json:"cfm_steps"`
+	HifiGanMs    float64 `json:"hifigan_ms"`
+	PostMs       float64 `json:"post_ms"`
+	TotalMs      float64 `json:"total_ms"`
+	AudioSec     float64 `json:"audio_sec"`
+	RTF          float64 `json:"rtf"`
+}
+
+type ProfileCallback func(p ClauseProfile)
+
+func durMs(d time.Duration) float64 {
+	return math.Round(float64(d.Microseconds())/10.0) / 100.0
+}
+
+// Warmup runs a short silent synthesis so CUDA PTX JIT & cuBLAS/cuDNN kernels compile during startup
+// instead of stalling the user's first message.
+func (e *Engine) Warmup(ctx context.Context) error {
+	_, err := e.Synthesize(ctx, "你好。", 1.0, 42, func(_ []float32, _ uint64) error {
+		return nil
+	})
+	return err
+}
+
 // Synthesize runs the full v4 pipeline for text, splitting into natural clauses and invoking onChunk for each clause's 48kHz float32 PCM.
 func (e *Engine) Synthesize(ctx context.Context, rawText string, speed float32, seed int64, onChunk ChunkCallback) (uint64, error) {
+	return e.SynthesizeWithProfile(ctx, rawText, speed, seed, onChunk, nil)
+}
+
+// SynthesizeWithProfile runs Synthesize and optionally invokes onProfile after each clause with per-stage timings.
+func (e *Engine) SynthesizeWithProfile(ctx context.Context, rawText string, speed float32, seed int64, onChunk ChunkCallback, onProfile ProfileCallback) (uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -249,16 +305,21 @@ func (e *Engine) Synthesize(ctx context.Context, rawText string, speed float32, 
 	rng := rand.New(rand.NewSource(seed))
 
 	var totalSamples uint64
-	for _, clause := range clauses {
+	for idx, clause := range clauses {
 		if err := ctx.Err(); err != nil {
 			return totalSamples, err
 		}
-		pcm, err := e.synthesizeClause(ctx, clause, speed, rng)
+		pcm, prof, err := e.synthesizeClause(ctx, clause, speed, rng)
 		if err != nil {
 			return totalSamples, err
 		}
 		if len(pcm) == 0 {
 			continue
+		}
+		if onProfile != nil {
+			prof.ClauseIndex = idx + 1
+			prof.TotalClauses = len(clauses)
+			onProfile(prof)
 		}
 		if err := onChunk(pcm, totalSamples); err != nil {
 			return totalSamples, err
@@ -268,31 +329,44 @@ func (e *Engine) Synthesize(ctx context.Context, rawText string, speed float32, 
 	return totalSamples, nil
 }
 
-func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed float32, rng *rand.Rand) ([]float32, error) {
+func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed float32, rng *rand.Rand) ([]float32, ClauseProfile, error) {
+	tClauseStart := time.Now()
+	var prof ClauseProfile
+	prof.CharCount = len([]rune(clause))
+
+	t0 := time.Now()
 	segs := e.frontend.Process(clause)
+	prof.FrontendMs = durMs(time.Since(t0))
 	if len(segs) == 0 {
-		return nil, nil
+		return nil, prof, nil
 	}
 
 	// 1. Run RoBERTa for ZH segments, zeros for EN segments -> concat bert2 [1024, T_ph2]
 	var phones2 []int64
 	for _, seg := range segs {
 		phones2 = append(phones2, seg.PhoneIDs...)
+		if seg.Lang == "zh" {
+			prof.ZhSegs++
+		} else {
+			prof.EnSegs++
+		}
 	}
 	tPh2 := len(phones2)
+	prof.PhoneCount = tPh2
 	if tPh2 == 0 {
-		return nil, nil
+		return nil, prof, nil
 	}
 	bert2 := make([]float32, 1024*tPh2) // [1024, T_ph2] row-major
 	phOffset := 0
+	tRobertaStart := time.Now()
 	for _, seg := range segs {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, prof, err
 		}
 		if seg.Lang == "zh" && len(seg.InputIDs) >= 3 {
 			hs, err := e.runRoberta(seg.InputIDs)
 			if err != nil {
-				return nil, fmt.Errorf("roberta: %w", err)
+				return nil, prof, fmt.Errorf("roberta: %w", err)
 			}
 			// hs is [seqLen, 1024]; trim [CLS] (0) and [SEP] (seqLen-1)
 			charIdx := 0
@@ -311,6 +385,7 @@ func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed floa
 			phOffset += len(seg.PhoneIDs)
 		}
 	}
+	prof.RobertaMs = durMs(time.Since(tRobertaStart))
 
 	// Combine with reference phones1 and bert1
 	ref := e.pack.Ref
@@ -326,16 +401,12 @@ func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed floa
 		copy(bertAll[c*tAll+tPh1:(c+1)*tAll], bert2[c*tPh2:(c+1)*tPh2])
 	}
 
-	// 2. GPT Prefill
+	// 2. GPT Prefill + 3. GPT Autoregressive Decode loop
+	// When both GPT sessions are on CUDA, use ORT IO Binding so k_cache/v_cache stay GPU-resident
+	// across all decode steps (eliminating 20–90x full KV-cache CPU<->GPU copies per sentence).
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, prof, err
 	}
-	logits, kCache, vCache, kvShape, err := e.runGPTPrefill(allPhones, bertAll, ref.PromptSemantic)
-	if err != nil {
-		return nil, fmt.Errorf("gpt_prefill: %w", err)
-	}
-
-	// 3. GPT Autoregressive Decode loop
 	sp := sampling.DefaultParams()
 	sp.EOSToken = e.pack.Manifest.EOSToken
 	yHist := make([]int64, len(ref.PromptSemantic), len(ref.PromptSemantic)+256)
@@ -344,44 +415,109 @@ func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed floa
 
 	var predSem []int64
 	const maxSteps = 1500
-	for step := 0; step < maxSteps; step++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		tok, stop := sampling.SampleNext(logits, yHist, step, sp, rng)
-		if stop {
-			break
-		}
-		yHist = append(yHist, tok)
-		predSem = append(predSem, tok)
-		if step == maxSteps-1 {
-			break
-		}
 
-		logits, kCache, vCache, kvShape, err = e.runGPTDecode(tok, yPromptLen+int64(step), kCache, vCache, kvShape)
+	if e.cudaMem != nil {
+		tPrefillStart := time.Now()
+		logits, kVal, vVal, err := e.runGPTPrefillGPU(allPhones, bertAll, ref.PromptSemantic)
 		if err != nil {
-			return nil, fmt.Errorf("gpt_decode step %d: %w", step, err)
+			return nil, prof, fmt.Errorf("gpt_prefill_gpu: %w", err)
 		}
+		prof.GptPrefillMs = durMs(time.Since(tPrefillStart))
+		defer func() {
+			if kVal != nil {
+				kVal.Close()
+			}
+			if vVal != nil {
+				vVal.Close()
+			}
+		}()
+
+		decBinding, err := e.sessDecode.CreateIoBinding()
+		if err != nil {
+			return nil, prof, fmt.Errorf("gpt_decode create io binding: %w", err)
+		}
+		defer decBinding.Close()
+
+		tDecodeStart := time.Now()
+		for step := 0; step < maxSteps; step++ {
+			if err := ctx.Err(); err != nil {
+				return nil, prof, err
+			}
+			tok, stop := sampling.SampleNext(logits, yHist, step, sp, rng)
+			if stop {
+				break
+			}
+			yHist = append(yHist, tok)
+			predSem = append(predSem, tok)
+			if step == maxSteps-1 {
+				break
+			}
+
+			nextLogits, nextK, nextV, err := e.runGPTDecodeGPU(decBinding, tok, yPromptLen+int64(step), kVal, vVal)
+			kVal.Close()
+			vVal.Close()
+			kVal = nextK
+			vVal = nextV
+			if err != nil {
+				return nil, prof, fmt.Errorf("gpt_decode_gpu step %d: %w", step, err)
+			}
+			logits = nextLogits
+		}
+		prof.GptDecodeMs = durMs(time.Since(tDecodeStart))
+	} else {
+		tPrefillStart := time.Now()
+		logits, kCache, vCache, kvShape, err := e.runGPTPrefill(allPhones, bertAll, ref.PromptSemantic)
+		if err != nil {
+			return nil, prof, fmt.Errorf("gpt_prefill: %w", err)
+		}
+		prof.GptPrefillMs = durMs(time.Since(tPrefillStart))
+
+		tDecodeStart := time.Now()
+		for step := 0; step < maxSteps; step++ {
+			if err := ctx.Err(); err != nil {
+				return nil, prof, err
+			}
+			tok, stop := sampling.SampleNext(logits, yHist, step, sp, rng)
+			if stop {
+				break
+			}
+			yHist = append(yHist, tok)
+			predSem = append(predSem, tok)
+			if step == maxSteps-1 {
+				break
+			}
+
+			logits, kCache, vCache, kvShape, err = e.runGPTDecode(tok, yPromptLen+int64(step), kCache, vCache, kvShape)
+			if err != nil {
+				return nil, prof, fmt.Errorf("gpt_decode step %d: %w", step, err)
+			}
+		}
+		prof.GptDecodeMs = durMs(time.Since(tDecodeStart))
 	}
+	prof.GptSteps = len(predSem)
 	if len(predSem) == 0 {
 		predSem = []int64{0}
 	}
 
 	// 4. SoVITS encp
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, prof, err
 	}
+	tEncpStart := time.Now()
 	feaTodo, feaShape, err := e.runSoVITSEncp(predSem, phones2, ref.GE)
 	if err != nil {
-		return nil, fmt.Errorf("sovits_encp: %w", err)
+		return nil, prof, fmt.Errorf("sovits_encp: %w", err)
 	}
+	prof.EncpMs = durMs(time.Since(tEncpStart))
 	tTodo := int(feaShape[2])
+	prof.MelFrames = tTodo
 
 	// 5. CFM chunked Euler diffusion loop
 	tMin := e.pack.Manifest.TMin
 	tChunk := e.pack.Manifest.TChunk
 	chunkLen := tChunk - tMin
 	steps := e.cfg.SampleSteps
+	prof.CfmSteps = steps
 	dVal := float32(1.0 / float64(steps))
 
 	curMel2 := make([]float32, len(ref.Mel2))
@@ -391,7 +527,9 @@ func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed floa
 
 	// Collect output mel frames: [100, tTodo]
 	allMel := make([]float32, 100*tTodo)
+	tCfmStart := time.Now()
 	for cIdx := 0; cIdx < tTodo; cIdx += chunkLen {
+		prof.CfmChunks++
 		end := cIdx + chunkLen
 		if end > tTodo {
 			end = tTodo
@@ -416,14 +554,59 @@ func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed floa
 			}
 		}
 
+		L := int64(tTotal)
+		tx, err := e.api.NewFloat32Tensor(e.mem, x, []int64{1, 100, L})
+		if err != nil {
+			return nil, prof, fmt.Errorf("cfm x tensor: %w", err)
+		}
+		tp, err := e.api.NewFloat32Tensor(e.mem, promptX, []int64{1, 100, L})
+		if err != nil {
+			tx.Close()
+			return nil, prof, fmt.Errorf("cfm prompt_x tensor: %w", err)
+		}
+		tm, err := e.api.NewFloat32Tensor(e.mem, mu, []int64{1, 512, L})
+		if err != nil {
+			tx.Close()
+			tp.Close()
+			return nil, prof, fmt.Errorf("cfm mu tensor: %w", err)
+		}
+		td, err := e.api.NewFloat32Tensor(e.mem, []float32{dVal}, []int64{1})
+		if err != nil {
+			tx.Close()
+			tp.Close()
+			tm.Close()
+			return nil, prof, fmt.Errorf("cfm d tensor: %w", err)
+		}
+		tBuf := []float32{0}
+		tt, err := e.api.NewFloat32Tensor(e.mem, tBuf, []int64{1})
+		if err != nil {
+			tx.Close()
+			tp.Close()
+			tm.Close()
+			td.Close()
+			return nil, prof, fmt.Errorf("cfm t tensor: %w", err)
+		}
+		cfmInputs := []*ort.Value{tx, tp, tm, tt, td}
+		cfmInNames := []string{"x", "prompt_x", "mu", "t", "d"}
+		cfmOutNames := []string{"v_pred"}
+
+		var cfmErr error
 		for j := 0; j < steps; j++ {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				cfmErr = err
+				break
 			}
-			tVal := float32(float64(j) / float64(steps))
-			vPred, err := e.runCFMStep(x, promptX, mu, tTotal, tVal, dVal)
+			tBuf[0] = float32(float64(j) / float64(steps))
+			outs, err := e.sessCFM.Run(nil, cfmInNames, cfmInputs, cfmOutNames)
 			if err != nil {
-				return nil, fmt.Errorf("cfm_step %d: %w", j, err)
+				cfmErr = fmt.Errorf("cfm_step %d: %w", j, err)
+				break
+			}
+			vPred, _, err := outs[0].Float32Data()
+			outs[0].Close()
+			if err != nil {
+				cfmErr = fmt.Errorf("cfm_step %d out: %w", j, err)
+				break
 			}
 			for ch := 0; ch < 100; ch++ {
 				base := ch * tTotal
@@ -434,6 +617,14 @@ func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed floa
 					x[base+ti] += dVal * vPred[base+ti]
 				}
 			}
+		}
+		tt.Close()
+		td.Close()
+		tm.Close()
+		tp.Close()
+		tx.Close()
+		if cfmErr != nil {
+			return nil, prof, cfmErr
 		}
 
 		// Slice generated part x[:, :, tMin:] into allMel[:, cIdx:end]
@@ -451,6 +642,7 @@ func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed floa
 			}
 		}
 	}
+	prof.CfmMs = durMs(time.Since(tCfmStart))
 
 	// Denormalize mel: (x + 1) / 2 * (2 - (-12)) + (-12) = (x + 1) * 7 - 12
 	for i := range allMel {
@@ -459,14 +651,17 @@ func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed floa
 
 	// 6. HiFi-GAN Vocoder -> 48kHz waveform
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, prof, err
 	}
+	tHifiStart := time.Now()
 	wav, err := e.runHifiGAN(allMel, tTodo)
 	if err != nil {
-		return nil, fmt.Errorf("hifigan: %w", err)
+		return nil, prof, fmt.Errorf("hifigan: %w", err)
 	}
+	prof.HifiGanMs = durMs(time.Since(tHifiStart))
 
 	// Peak normalize only if > 1.0 (matches api.py)
+	tPostStart := time.Now()
 	var maxAbs float32
 	for _, s := range wav {
 		if a := float32(math.Abs(float64(s))); a > maxAbs {
@@ -484,8 +679,18 @@ func (e *Engine) synthesizeClause(ctx context.Context, clause string, speed floa
 	if speed > 0.5 && speed < 2.0 && math.Abs(float64(speed-1.0)) > 0.01 {
 		wav = resampleLinear(wav, float64(speed))
 	}
+	prof.PostMs = durMs(time.Since(tPostStart))
+	prof.TotalMs = durMs(time.Since(tClauseStart))
+	sr := e.SampleRate()
+	if sr <= 0 {
+		sr = 48000
+	}
+	prof.AudioSec = math.Round(float64(len(wav))/float64(sr)*1000.0) / 1000.0
+	if prof.AudioSec > 0 {
+		prof.RTF = math.Round((prof.TotalMs/1000.0)/prof.AudioSec*1000.0) / 1000.0
+	}
 
-	return wav, nil
+	return wav, prof, nil
 }
 
 func (e *Engine) runRoberta(inputIDs []int64) ([]float32, error) {
@@ -605,6 +810,130 @@ func (e *Engine) runGPTDecode(tok int64, posIdx int64, kc, vc []float32, kvShape
 		return nil, nil, nil, nil, err
 	}
 	return logits, kOut, vOut, kDims, nil
+}
+
+func (e *Engine) runGPTPrefillGPU(x []int64, bert []float32, yPrompt []int64) ([]float32, *ort.Value, *ort.Value, error) {
+	tx, err := e.api.NewInt64Tensor(e.mem, x, []int64{1, int64(len(x))})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer tx.Close()
+	tb, err := e.api.NewFloat32Tensor(e.mem, bert, []int64{1, 1024, int64(len(x))})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer tb.Close()
+	ty, err := e.api.NewInt64Tensor(e.mem, yPrompt, []int64{1, int64(len(yPrompt))})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer ty.Close()
+
+	binding, err := e.sessPrefill.CreateIoBinding()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer binding.Close()
+
+	if err := binding.BindInput("x", tx); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindInput("bert_feature", tb); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindInput("y_prompt", ty); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindOutputToDevice("logits", e.mem); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindOutputToDevice("k_cache", e.cudaMem); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindOutputToDevice("v_cache", e.cudaMem); err != nil {
+		return nil, nil, nil, err
+	}
+
+	if err := e.sessPrefill.RunWithBinding(nil, binding); err != nil {
+		return nil, nil, nil, err
+	}
+	outs, err := binding.GetBoundOutputValues()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(outs) < 3 {
+		for _, o := range outs {
+			o.Close()
+		}
+		return nil, nil, nil, fmt.Errorf("gpt_prefill_gpu expected 3 outputs, got %d", len(outs))
+	}
+	logits, _, err := outs[0].Float32Data()
+	outs[0].Close()
+	if err != nil {
+		outs[1].Close()
+		outs[2].Close()
+		return nil, nil, nil, err
+	}
+	return logits, outs[1], outs[2], nil
+}
+
+func (e *Engine) runGPTDecodeGPU(binding *ort.IoBinding, tok int64, posIdx int64, kVal, vVal *ort.Value) ([]float32, *ort.Value, *ort.Value, error) {
+	tt, err := e.api.NewInt64Tensor(e.mem, []int64{tok}, []int64{1, 1})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer tt.Close()
+	tp, err := e.api.NewInt64Tensor(e.mem, []int64{posIdx}, []int64{1})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer tp.Close()
+
+	binding.ClearBoundInputs()
+	binding.ClearBoundOutputs()
+	if err := binding.BindInput("y_token", tt); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindInput("pos_idx", tp); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindInput("k_cache", kVal); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindInput("v_cache", vVal); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindOutputToDevice("logits", e.mem); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindOutputToDevice("k_cache_out", e.cudaMem); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := binding.BindOutputToDevice("v_cache_out", e.cudaMem); err != nil {
+		return nil, nil, nil, err
+	}
+
+	if err := e.sessDecode.RunWithBinding(nil, binding); err != nil {
+		return nil, nil, nil, err
+	}
+	outs, err := binding.GetBoundOutputValues()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(outs) < 3 {
+		for _, o := range outs {
+			o.Close()
+		}
+		return nil, nil, nil, fmt.Errorf("gpt_decode_gpu expected 3 outputs, got %d", len(outs))
+	}
+	logits, _, err := outs[0].Float32Data()
+	outs[0].Close()
+	if err != nil {
+		outs[1].Close()
+		outs[2].Close()
+		return nil, nil, nil, err
+	}
+	return logits, outs[1], outs[2], nil
 }
 
 func (e *Engine) runSoVITSEncp(codes []int64, textIDs []int64, ge []float32) ([]float32, []int64, error) {

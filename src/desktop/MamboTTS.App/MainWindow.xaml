@@ -282,27 +282,268 @@
           </ScrollViewer>
         </Grid>
 
-        <!-- ==================== 4. 引擎 ==================== -->
+        <!-- ==================== 4. 引擎 Dashboard ==================== -->
         <ScrollViewer x:Name="PageEngine" Visibility="Collapsed" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-          <StackPanel Spacing="12" HorizontalAlignment="Stretch">
-            <TextBlock Text="引擎状态" FontSize="22" FontWeight="SemiBold" />
-            <Border CornerRadius="8" Padding="14" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
-              <StackPanel Spacing="8">
-                <TextBlock x:Name="EngModelText" Text="模型包：—" FontSize="14" FontWeight="SemiBold" />
-                <TextBlock x:Name="EngProviderText" Text="执行提供程序：—" FontSize="13" />
-                <TextBlock x:Name="EngPrecisionText" Text="推理精度：FP32（v4 LoRA 已合并）" FontSize="13" />
-                <TextBlock x:Name="EngVramDetailText" Text="整卡显存：—" FontSize="13" />
-                <TextBlock x:Name="EngPidText" Text="进程：—" FontSize="13" />
-                <TextBlock x:Name="EngMetricsText" Text="最近指标：首包 — · 发送至起播 — · RTF —" FontSize="13" />
-                <TextBlock x:Name="EngFaultText" Text="故障信息：无" FontSize="13" Opacity="0.75" />
-                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,6,0,0">
-                  <Button x:Name="EngWarmupBtn" Content="预热模型" Style="{ThemeResource AccentButtonStyle}" Click="WarmupBtn_Click" />
-                  <Button x:Name="EngUnloadBtn" Content="释放显存" Click="UnloadBtn_Click" />
-                  <Button x:Name="EngRecoverBtn" Content="手动恢复故障" Click="RecoverBtn_Click" />
+          <StackPanel Spacing="14" HorizontalAlignment="Stretch">
+
+            <!-- Header Row: Title + Live Status Badge + Quick Controls -->
+            <Grid ColumnSpacing="10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                <TextBlock Text="引擎状态" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <Border x:Name="EngStatusPill" CornerRadius="12" Padding="10,4" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" VerticalAlignment="Center">
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Ellipse x:Name="EngStatusDot" Width="8" Height="8" Fill="#9CA3AF" VerticalAlignment="Center" />
+                    <TextBlock x:Name="EngStatusBadgeText" Text="未加载" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Border>
+              </StackPanel>
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button x:Name="EngWarmupBtn" Content="预热模型" Style="{ThemeResource AccentButtonStyle}" Click="WarmupBtn_Click" />
+                <Button x:Name="EngUnloadBtn" Content="释放显存" Click="UnloadBtn_Click" />
+                <Button x:Name="EngRecoverBtn" Content="恢复故障" Visibility="Collapsed" Click="RecoverBtn_Click" />
+              </StackPanel>
+            </Grid>
+
+            <!-- Row 1: 4-Column KPI Metric Cards -->
+            <Grid ColumnSpacing="10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+
+              <!-- KPI 1: Execution Provider -->
+              <Border Grid.Column="0" CornerRadius="8" Padding="14,12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="执行后端" FontSize="11" Opacity="0.65" />
+                  <TextBlock x:Name="EngKpiBackend" Text="—" FontSize="20" FontWeight="SemiBold" />
+                  <TextBlock x:Name="EngKpiBackendSub" Text="等待初始化" FontSize="11" Opacity="0.68" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
-                <TextBlock x:Name="EngUnloadHint" Text="队列非空时禁用释放显存，请先播完或全部停止。" FontSize="11" Opacity="0.65" />
+              </Border>
+
+              <!-- KPI 2: First Chunk Latency -->
+              <Border Grid.Column="1" CornerRadius="8" Padding="14,12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="合成首包" FontSize="11" Opacity="0.65" />
+                  <TextBlock x:Name="EngKpiFirstChunk" Text="—" FontSize="20" FontWeight="SemiBold" />
+                  <TextBlock Text="最近一次推理耗时" FontSize="11" Opacity="0.68" />
+                </StackPanel>
+              </Border>
+
+              <!-- KPI 3: Send to Play Latency -->
+              <Border Grid.Column="2" CornerRadius="8" Padding="14,12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="发送至起播" FontSize="11" Opacity="0.65" />
+                  <TextBlock x:Name="EngKpiSendToPlay" Text="—" FontSize="20" FontWeight="SemiBold" />
+                  <TextBlock Text="端到端响应延迟" FontSize="11" Opacity="0.68" />
+                </StackPanel>
+              </Border>
+
+              <!-- KPI 4: Real-Time Factor (RTF) -->
+              <Border Grid.Column="3" CornerRadius="8" Padding="14,12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="实时率 (RTF)" FontSize="11" Opacity="0.65" />
+                  <TextBlock x:Name="EngKpiRtf" Text="—" FontSize="20" FontWeight="SemiBold" />
+                  <TextBlock x:Name="EngKpiStepsSub" Text="CFM 16 步 · 48 kHz" FontSize="11" Opacity="0.68" />
+                </StackPanel>
+              </Border>
+            </Grid>
+
+            <!-- Row 2: 2-Column Resource & Runtime Cards -->
+            <Grid ColumnSpacing="12">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+
+              <!-- Left Card: GPU VRAM & Inference Precision -->
+              <Border Grid.Column="0" CornerRadius="8" Padding="16" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="12">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="整卡显存占用" FontSize="14" FontWeight="SemiBold" />
+                    <TextBlock x:Name="EngVramPctText" Grid.Column="1" Text="—" FontSize="13" FontWeight="SemiBold" Opacity="0.82" />
+                  </Grid>
+                  <StackPanel Spacing="6">
+                    <TextBlock x:Name="EngVramDetailText" Text="—" FontSize="18" FontWeight="SemiBold" />
+                    <ProgressBar x:Name="EngVramBar" Minimum="0" Maximum="100" Value="0" Height="6" />
+                  </StackPanel>
+                  <Grid RowSpacing="6" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="84" />
+                      <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto" />
+                      <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="推理精度" FontSize="12" Opacity="0.65" />
+                    <TextBlock x:Name="EngPrecisionText" Grid.Row="0" Grid.Column="1" Text="FP32 + GPT FP16（v4 LoRA）" FontSize="12" />
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="设备策略" FontSize="12" Opacity="0.65" />
+                    <TextBlock x:Name="EngDevicePolicyText" Grid.Row="1" Grid.Column="1" Text="自动（优先 CUDA）" FontSize="12" />
+                  </Grid>
+                </StackPanel>
+              </Border>
+
+              <!-- Right Card: Model Pack & Process Telemetry -->
+              <Border Grid.Column="1" CornerRadius="8" Padding="16" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="10">
+                  <TextBlock Text="模型与进程运行态" FontSize="14" FontWeight="SemiBold" />
+                  <Grid RowSpacing="8" ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="84" />
+                      <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto" />
+                      <RowDefinition Height="Auto" />
+                      <RowDefinition Height="Auto" />
+                      <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="模型包" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                    <TextBlock x:Name="EngModelText" Grid.Row="0" Grid.Column="1" Text="—" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="提供程序" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                    <TextBlock x:Name="EngProviderText" Grid.Row="1" Grid.Column="1" Text="—" FontSize="12" TextTrimming="CharacterEllipsis" />
+
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Core 进程" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                    <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                      <Ellipse x:Name="EngCoreDot" Width="7" Height="7" Fill="#9CA3AF" VerticalAlignment="Center" />
+                      <TextBlock x:Name="EngCorePidText" Text="未启动" FontSize="12" VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <TextBlock Grid.Row="3" Grid.Column="0" Text="Worker 进程" FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
+                    <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                      <Ellipse x:Name="EngWorkerDot" Width="7" Height="7" Fill="#9CA3AF" VerticalAlignment="Center" />
+                      <TextBlock x:Name="EngWorkerPidText" Text="未加载" FontSize="12" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Grid>
+                </StackPanel>
+              </Border>
+            </Grid>
+
+            <!-- Row 3: Health & Diagnostics Footer Card -->
+            <Border x:Name="EngHealthCard" CornerRadius="8" Padding="14,12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+              <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
+                  <TextBlock x:Name="EngFaultText" Text="✓ 引擎运行正常，当前无故障" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
+                  <TextBlock x:Name="EngUnloadHint" Text="队列非空时禁用释放显存，请先播完或全部停止；修改采样步数/推理设备后可点「预热模型」立即生效。" FontSize="11" Opacity="0.65" TextWrapping="Wrap" />
+                </StackPanel>
+                <ToggleSwitch x:Name="EngVerboseToggle" Grid.Column="1" OnContent="延迟剖析: 开" OffContent="延迟剖析: 关" MinWidth="0" VerticalAlignment="Center" Toggled="EngVerboseToggle_Toggled" ToolTipService.ToolTip="开启 Debug/Verbose 模式：实时记录每次合成的各模型阶段耗时与 IPC/音频起播延迟，无需重启引擎" />
+                <Button Grid.Column="2" Content="打开日志目录" Click="OpenLogsDirBtn_Click" VerticalAlignment="Center" />
+              </Grid>
+            </Border>
+
+            <!-- Row 4: Debug / Verbose Live Latency Breakdown Card (visible when VerboseLogging is enabled) -->
+            <Border x:Name="EngVerboseCard" Visibility="Collapsed" CornerRadius="8" Padding="16" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+              <StackPanel Spacing="12">
+                <Grid ColumnSpacing="8">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Text="实时合成延迟剖析（Debug / Verbose）" FontSize="14" FontWeight="SemiBold" />
+                    <TextBlock x:Name="EngPerfSummaryText" Text="等待下一次合成… 详细耗时同步写入 app.log（[DEBUG]）与 core.log（[VERBOSE]）。" FontSize="11" Opacity="0.7" TextWrapping="Wrap" />
+                  </StackPanel>
+                  <Button Grid.Column="1" Content="清空" Click="EngClearPerfBtn_Click" VerticalAlignment="Center" />
+                  <Button Grid.Column="2" Content="导出脱敏日志" Click="ExportSanitizedLogsBtn_Click" VerticalAlignment="Center" />
+                </Grid>
+
+                <!-- Proportional Stage Bar -->
+                <Border CornerRadius="4" Height="10" Background="{ThemeResource LayerFillColorDefaultBrush}">
+                  <Grid x:Name="EngPerfBarGrid">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition x:Name="PerfColFrontend" Width="1*" />
+                      <ColumnDefinition x:Name="PerfColRoberta" Width="1*" />
+                      <ColumnDefinition x:Name="PerfColPrefill" Width="1*" />
+                      <ColumnDefinition x:Name="PerfColDecode" Width="1*" />
+                      <ColumnDefinition x:Name="PerfColEncp" Width="1*" />
+                      <ColumnDefinition x:Name="PerfColCfm" Width="1*" />
+                      <ColumnDefinition x:Name="PerfColHifi" Width="1*" />
+                    </Grid.ColumnDefinitions>
+                    <Border Grid.Column="0" Background="#60A5FA" />
+                    <Border Grid.Column="1" Background="#A78BFA" />
+                    <Border Grid.Column="2" Background="#34D399" />
+                    <Border Grid.Column="3" Background="#FBBF24" />
+                    <Border Grid.Column="4" Background="#38BDF8" />
+                    <Border Grid.Column="5" Background="#F472B6" />
+                    <Border Grid.Column="6" Background="#FB923C" />
+                  </Grid>
+                </Border>
+
+                <!-- Stage Breakdown Legend Grid (4 + 3) -->
+                <Grid ColumnSpacing="10" RowSpacing="6">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                  </Grid.ColumnDefinitions>
+                  <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                  </Grid.RowDefinitions>
+
+                  <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Spacing="6">
+                    <Ellipse Width="7" Height="7" Fill="#60A5FA" VerticalAlignment="Center" />
+                    <TextBlock x:Name="PerfLblFrontend" Text="前端 —" FontSize="11" Opacity="0.85" />
+                  </StackPanel>
+                  <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                    <Ellipse Width="7" Height="7" Fill="#A78BFA" VerticalAlignment="Center" />
+                    <TextBlock x:Name="PerfLblRoberta" Text="RoBERTa —" FontSize="11" Opacity="0.85" />
+                  </StackPanel>
+                  <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" Spacing="6">
+                    <Ellipse Width="7" Height="7" Fill="#34D399" VerticalAlignment="Center" />
+                    <TextBlock x:Name="PerfLblPrefill" Text="GPT预填 —" FontSize="11" Opacity="0.85" />
+                  </StackPanel>
+                  <StackPanel Grid.Row="0" Grid.Column="3" Orientation="Horizontal" Spacing="6">
+                    <Ellipse Width="7" Height="7" Fill="#FBBF24" VerticalAlignment="Center" />
+                    <TextBlock x:Name="PerfLblDecode" Text="GPT解码 —" FontSize="11" Opacity="0.85" />
+                  </StackPanel>
+
+                  <StackPanel Grid.Row="1" Grid.Column="0" Orientation="Horizontal" Spacing="6">
+                    <Ellipse Width="7" Height="7" Fill="#38BDF8" VerticalAlignment="Center" />
+                    <TextBlock x:Name="PerfLblEncp" Text="SoVITS —" FontSize="11" Opacity="0.85" />
+                  </StackPanel>
+                  <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                    <Ellipse Width="7" Height="7" Fill="#F472B6" VerticalAlignment="Center" />
+                    <TextBlock x:Name="PerfLblCfm" Text="CFM扩散 —" FontSize="11" Opacity="0.85" />
+                  </StackPanel>
+                  <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" Spacing="6">
+                    <Ellipse Width="7" Height="7" Fill="#FB923C" VerticalAlignment="Center" />
+                    <TextBlock x:Name="PerfLblHifi" Text="HiFi-GAN —" FontSize="11" Opacity="0.85" />
+                  </StackPanel>
+                  <StackPanel Grid.Row="1" Grid.Column="3" Orientation="Horizontal" Spacing="6">
+                    <Ellipse Width="7" Height="7" Fill="#9CA3AF" VerticalAlignment="Center" />
+                    <TextBlock x:Name="PerfLblPost" Text="后处理 —" FontSize="11" Opacity="0.85" />
+                  </StackPanel>
+                </Grid>
+
+                <!-- Recent Synthesis Trace Log -->
+                <Border CornerRadius="6" Padding="10,8" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                  <ScrollViewer MinHeight="64" MaxHeight="180" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                    <TextBlock x:Name="EngPerfLogText" Padding="0,0,0,12" Text="暂无剖析记录。开启状态下发送任意播报文本，此处将实时显示每次合成的逐阶段耗时明细。" FontFamily="Consolas" FontSize="11" Opacity="0.85" IsTextSelectionEnabled="True" TextWrapping="NoWrap" />
+                  </ScrollViewer>
+                </Border>
               </StackPanel>
             </Border>
+
           </StackPanel>
         </ScrollViewer>
 
@@ -708,10 +949,15 @@
                     <ColumnDefinition Width="230" />
                     <ColumnDefinition Width="*" />
                   </Grid.ColumnDefinitions>
-                  <TextBlock Grid.Column="0" Text="运行库源" FontSize="13" VerticalAlignment="Center" Opacity="0.86" />
-                  <ComboBox x:Name="SetupRuntimeMirrorCombo" Grid.Column="1" SelectedIndex="0" HorizontalAlignment="Stretch">
-                    <ComboBoxItem x:Name="RtItemCn" Content="TUNA PyPI (测速中...)" Tag="cn" />
-                    <ComboBoxItem x:Name="RtItemGlobal" Content="PyPI Official (测速中...)" Tag="global" />
+                  <TextBlock Grid.Column="0" Text="Python 源" FontSize="13" VerticalAlignment="Center" Opacity="0.86" />
+                  <ComboBox x:Name="SetupRuntimeMirrorCombo" Grid.Column="1" SelectedIndex="0" SelectionChanged="SetupRuntimeMirrorCombo_SelectionChanged" HorizontalAlignment="Stretch">
+                    <ComboBoxItem x:Name="RtItemTuna" Content="清华 TUNA (测速中...)" Tag="tuna" />
+                    <ComboBoxItem x:Name="RtItemTencent" Content="腾讯云 Tencent (测速中...)" Tag="tencent" />
+                    <ComboBoxItem x:Name="RtItemAliyun" Content="阿里云 Aliyun (测速中...)" Tag="aliyun" />
+                    <ComboBoxItem x:Name="RtItemHuawei" Content="华为云 Huawei (测速中...)" Tag="huawei" />
+                    <ComboBoxItem x:Name="RtItemUstc" Content="中科大 USTC (测速中...)" Tag="ustc" />
+                    <ComboBoxItem x:Name="RtItemBfsu" Content="北外 BFSU (测速中...)" Tag="bfsu" />
+                    <ComboBoxItem x:Name="RtItemPypi" Content="PyPI Official (测速中...)" Tag="pypi" />
                   </ComboBox>
                   <ComboBox x:Name="SetupRuntimeFlavorCombo" Grid.Column="2" SelectedIndex="0" HorizontalAlignment="Stretch">
                     <ComboBoxItem Content="CUDA GPU 运行库（NVIDIA 显卡 · ~1.6 GB）" Tag="cuda" />
@@ -738,11 +984,13 @@
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
               </Grid.ColumnDefinitions>
               <Button x:Name="SetupPrevStepBtn" Grid.Column="0" Content="← 上一步：修改目录" Click="SetupPrevStepBtn_Click" />
-              <Button x:Name="SetupCancelDownloadBtn" Grid.Column="2" Content="取消下载" Visibility="Collapsed" Click="SetupCancelDownloadBtn_Click" />
-              <Button x:Name="SetupDownloadBtn" Grid.Column="3" Content="开始并行下载" Style="{ThemeResource AccentButtonStyle}" Click="SetupDownloadBtn_Click" />
-              <Button x:Name="SetupFinishBtn" Grid.Column="4" Content="完成并进入主界面" Visibility="Collapsed" Style="{ThemeResource AccentButtonStyle}" Click="SetupSaveVerifyBtn_Click" />
+              <Button x:Name="SetupCancelDownloadBtn" Grid.Column="2" Content="停止下载" Visibility="Collapsed" Click="SetupCancelDownloadBtn_Click" />
+              <Button x:Name="SetupSwitchMirrorBtn" Grid.Column="3" Content="换源并续传" Style="{ThemeResource AccentButtonStyle}" Visibility="Collapsed" Click="SetupSwitchMirrorBtn_Click" ToolTipService.ToolTip="立即停止当前慢速连接，保留已下载断点并从新选择的源续传" />
+              <Button x:Name="SetupDownloadBtn" Grid.Column="4" Content="开始并行下载" Style="{ThemeResource AccentButtonStyle}" Click="SetupDownloadBtn_Click" />
+              <Button x:Name="SetupFinishBtn" Grid.Column="5" Content="完成并进入主界面" Visibility="Collapsed" Style="{ThemeResource AccentButtonStyle}" Click="SetupSaveVerifyBtn_Click" />
             </Grid>
           </StackPanel>
 

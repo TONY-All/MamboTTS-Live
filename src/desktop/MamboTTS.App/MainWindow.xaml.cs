@@ -65,6 +65,7 @@ public sealed partial class MainWindow : Window
         SizeChanged += MainWindow_SizeChanged;
 
         _settings = _settingsStore.Load();
+        AppLogger.VerboseEnabled = _settings.VerboseLogging;
         _sqlite.MarkUnfinishedAsInterrupted();
 
         _player.Volume = Math.Clamp(_settings.Volume, 0f, 1f);
@@ -75,10 +76,12 @@ public sealed partial class MainWindow : Window
 
         _resCheck = AppPaths.ValidateResources(_settings);
         _client = new CoreSynthesisClient(BuildCoreOptions());
+        _client.VerbosePerfReceived += OnVerbosePerfReceived;
 
         _coord = new PlaybackQueueCoordinator(_client, _player, _sqlite, _sqlite, () => _settings);
         _coord.StateChanged += snap => DispatcherQueue.TryEnqueue(() => RenderSnapshot(snap));
         _coord.ToastRequested += (msg, warn) => DispatcherQueue.TryEnqueue(() => ShowToast(msg, warn));
+        _coord.DebugTrace += (cat, msg) => AppLogger.Debug(cat, msg);
 
         _quickInput = new QuickInputOverlay(
             () => _settings,
@@ -363,31 +366,51 @@ public sealed partial class MainWindow : Window
             }
             foreach (var r in rtRes)
             {
-                if (r.Id == "cn") RtItemCn.Content = Fmt(r);
-                else if (r.Id == "global") RtItemGlobal.Content = Fmt(r);
+                if (r.Id == "tuna") RtItemTuna.Content = Fmt(r);
+                else if (r.Id == "tencent") RtItemTencent.Content = Fmt(r);
+                else if (r.Id == "aliyun") RtItemAliyun.Content = Fmt(r);
+                else if (r.Id == "huawei") RtItemHuawei.Content = Fmt(r);
+                else if (r.Id == "ustc") RtItemUstc.Content = Fmt(r);
+                else if (r.Id == "bfsu") RtItemBfsu.Content = Fmt(r);
+                else if (r.Id == "pypi") RtItemPypi.Content = Fmt(r);
             }
 
             var bestModel = modelRes.Where(r => r.Reachable).OrderBy(r => r.LatencyMs).FirstOrDefault();
             var bestRt = rtRes.Where(r => r.Reachable).OrderBy(r => r.LatencyMs).FirstOrDefault();
 
-            if (bestModel != null)
+            if (!_isSetupDownloading)
             {
-                int mIdx = bestModel.Id == "ms" ? 0 : bestModel.Id == "hfm" ? 1 : 2;
-                SetupMirrorCombo.SelectedIndex = -1;
-                SetupMirrorCombo.SelectedIndex = mIdx;
-                SetupManifestUrlBox.Text = bestModel.Url;
-            }
-            if (bestRt != null)
-            {
-                int rIdx = bestRt.Id == "cn" ? 0 : 1;
-                SetupRuntimeMirrorCombo.SelectedIndex = -1;
-                SetupRuntimeMirrorCombo.SelectedIndex = rIdx;
+                if (bestModel != null)
+                {
+                    int mIdx = bestModel.Id == "ms" ? 0 : bestModel.Id == "hfm" ? 1 : 2;
+                    SetupMirrorCombo.SelectedIndex = -1;
+                    SetupMirrorCombo.SelectedIndex = mIdx;
+                    SetupManifestUrlBox.Text = bestModel.Url;
+                }
+                if (bestRt != null)
+                {
+                    int rIdx = bestRt.Id switch
+                    {
+                        "tuna" => 0,
+                        "tencent" => 1,
+                        "aliyun" => 2,
+                        "huawei" => 3,
+                        "ustc" => 4,
+                        "bfsu" => 5,
+                        "pypi" => 6,
+                        _ => 0
+                    };
+                    SetupRuntimeMirrorCombo.SelectedIndex = -1;
+                    SetupRuntimeMirrorCombo.SelectedIndex = rIdx;
+                }
             }
 
             if (bestModel != null && bestRt != null)
             {
                 SetupProbeStatusText.Foreground = okBrush;
-                SetupProbeStatusText.Text = $"✓ 已自动优选：{bestModel.Label} ({bestModel.LatencyMs} ms) + {bestRt.Label} ({bestRt.LatencyMs} ms)";
+                SetupProbeStatusText.Text = _isSetupDownloading
+                    ? $"✓ 测速完成：最快 {bestModel.Label} ({bestModel.LatencyMs} ms) + {bestRt.Label} ({bestRt.LatencyMs} ms)（切源后可点「换源并续传」）"
+                    : $"✓ 已自动优选：{bestModel.Label} ({bestModel.LatencyMs} ms) + {bestRt.Label} ({bestRt.LatencyMs} ms)";
             }
             else
             {
@@ -406,6 +429,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private bool _isSetupDownloading;
+    private bool _switchMirrorRequested;
+    private string _activeDownloadModelUrl = "";
+    private string _activeDownloadRtMirrorId = "";
+
     private void SetupMirrorCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (SetupManifestUrlBox == null) return;
@@ -415,13 +443,48 @@ public sealed partial class MainWindow : Window
             else if (tag == "hfm") SetupManifestUrlBox.Text = ResourceDownloaderService.HfMirrorManifestUrl;
             else if (tag == "hf") SetupManifestUrlBox.Text = ResourceDownloaderService.HuggingFaceManifestUrl;
         }
+        UpdateSwitchMirrorButtonState();
     }
+
+    private void SetupRuntimeMirrorCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        UpdateSwitchMirrorButtonState();
+    }
+
+    private void UpdateSwitchMirrorButtonState()
+    {
+        if (!_isSetupDownloading || SetupSwitchMirrorBtn == null) return;
+        string curModelUrl = SetupManifestUrlBox.Text.Trim();
+        string curRtId = GetSelectedRuntimeMirrorId();
+        bool changed = !curModelUrl.Equals(_activeDownloadModelUrl, StringComparison.OrdinalIgnoreCase)
+            || !curRtId.Equals(_activeDownloadRtMirrorId, StringComparison.OrdinalIgnoreCase);
+        SetupSwitchMirrorBtn.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private string GetSelectedRuntimeMirrorId() =>
+        SetupRuntimeMirrorCombo.SelectedItem is ComboBoxItem rtItem && rtItem.Tag is string id && !string.IsNullOrWhiteSpace(id)
+            ? id
+            : "tuna";
 
     private void SetupCancelDownloadBtn_Click(object sender, RoutedEventArgs e)
     {
+        _switchMirrorRequested = false;
         _downloadCts?.Cancel();
+        SetupCancelDownloadBtn.IsEnabled = false;
+        SetupSwitchMirrorBtn.Visibility = Visibility.Collapsed;
         SetupDownloadStatus.Foreground = new SolidColorBrush(Color.FromArgb(255, 245, 158, 11));
-        SetupDownloadStatus.Text = "正在取消下载（已保留 .part/.seg 断点缓存，下次可继续下载）...";
+        SetupDownloadStatus.Text = "正在停止下载（已保留 .part/.seg 断点缓存，可随时换源或续传）...";
+    }
+
+    private void SetupSwitchMirrorBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_isSetupDownloading) return;
+        _switchMirrorRequested = true;
+        SetupSwitchMirrorBtn.Visibility = Visibility.Collapsed;
+        SetupCancelDownloadBtn.IsEnabled = false;
+        SetupDownloadStatus.Foreground = new SolidColorBrush(Color.FromArgb(255, 96, 178, 255));
+        SetupDownloadStatus.Text = "正在切换下载源并保留断点续传...";
+        _downloadCts?.Cancel();
     }
 
     private void OpenSetupWizardBtn_Click(object sender, RoutedEventArgs e)
@@ -446,6 +509,11 @@ public sealed partial class MainWindow : Window
     }
 
     private async void SetupDownloadBtn_Click(object sender, RoutedEventArgs e)
+    {
+        await RunSetupDownloadAsync();
+    }
+
+    private async Task RunSetupDownloadAsync()
     {
         var url = string.IsNullOrWhiteSpace(SetupManifestUrlBox.Text)
             ? ResourceDownloaderService.ModelScopeManifestUrl
@@ -475,16 +543,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _downloadCts?.Dispose();
-        _downloadCts = new CancellationTokenSource();
-        SetupDownloadBtn.IsEnabled = false;
-        SetupPrevStepBtn.IsEnabled = false;
-        SetupCancelDownloadBtn.Visibility = Visibility.Visible;
-        SetupDownloadStatus.Foreground = infoBrush;
-
-        var rtMode = (SetupRuntimeMirrorCombo.SelectedItem is ComboBoxItem rtItem && rtItem.Tag as string == "global")
-            ? RuntimeMirrorMode.GlobalPyPiFirst
-            : RuntimeMirrorMode.ChinaTunaFirst;
+        string rtMirrorId = GetSelectedRuntimeMirrorId();
         var rtFlavor = (SetupRuntimeFlavorCombo.SelectedItem is ComboBoxItem flItem && flItem.Tag as string == "cpu")
             ? RuntimePackageFlavor.CpuOnly
             : RuntimePackageFlavor.CudaGpu;
@@ -496,37 +555,73 @@ public sealed partial class MainWindow : Window
             _settingsStore.Save(_settings);
         }
 
+        _downloadCts?.Dispose();
+        _downloadCts = new CancellationTokenSource();
+        _isSetupDownloading = true;
+        _switchMirrorRequested = false;
+        _activeDownloadModelUrl = url;
+        _activeDownloadRtMirrorId = rtMirrorId;
+
+        SetupDownloadBtn.IsEnabled = false;
+        SetupPrevStepBtn.IsEnabled = false;
+        SetupRuntimeFlavorCombo.IsEnabled = false;
+        SetupCancelDownloadBtn.IsEnabled = true;
+        SetupCancelDownloadBtn.Visibility = Visibility.Visible;
+        SetupSwitchMirrorBtn.Visibility = Visibility.Collapsed;
+        SetupDownloadStatus.Foreground = infoBrush;
+
         var prog = new Progress<DownloadProgress>(p =>
         {
             SetupDownloadProgress.Value = p.Percent;
             SetupDownloadStatus.Text = p.StatusText;
         });
+
+        bool shouldRestartWithNewMirror = false;
         try
         {
             await ResourceDownloaderService.DownloadAllNeededInParallelAsync(
-                url, modelDir, rtDir, needModel, needRuntime, rtMode, prog, _downloadCts.Token, rtFlavor);
+                url, modelDir, rtDir, needModel, needRuntime, rtMirrorId, prog, _downloadCts.Token, rtFlavor);
             EvaluateResourceRootPreview(rootDir);
             SetupDownloadStatus.Foreground = _resCheck.IsReady ? okBrush : errBrush;
             SetupDownloadStatus.Text = _resCheck.IsReady
                 ? "✓ 全部资源并行下载、SHA-256 校验与解压完成！点击「完成并进入主界面」即可开始使用。"
                 : "下载已完成，但仍有文件缺失，请返回上一步检查目录。";
             SetupFinishBtn.Visibility = _resCheck.IsReady ? Visibility.Visible : Visibility.Collapsed;
+            SetupDownloadBtn.Content = "开始并行下载";
         }
         catch (OperationCanceledException)
         {
-            SetupDownloadStatus.Foreground = new SolidColorBrush(Color.FromArgb(255, 245, 158, 11));
-            SetupDownloadStatus.Text = "已取消下载（已保留 .part/.seg 断点缓存，下次点击可续传）。";
+            if (_switchMirrorRequested)
+            {
+                shouldRestartWithNewMirror = true;
+            }
+            else
+            {
+                SetupDownloadStatus.Foreground = new SolidColorBrush(Color.FromArgb(255, 245, 158, 11));
+                SetupDownloadStatus.Text = "已停止下载（已保留 .part/.seg 断点缓存，切换上方镜像源后点击「继续下载」即可续传）。";
+                SetupDownloadBtn.Content = "继续下载（断点续传）";
+            }
         }
         catch (Exception ex)
         {
             SetupDownloadStatus.Foreground = errBrush;
-            SetupDownloadStatus.Text = $"下载失败：{ex.Message}";
+            SetupDownloadStatus.Text = $"下载失败：{ex.Message}（可切换上方模型源或 Python 源后点「继续下载」重试）";
+            SetupDownloadBtn.Content = "继续下载（断点续传）";
         }
         finally
         {
+            _isSetupDownloading = false;
+            _switchMirrorRequested = false;
             SetupDownloadBtn.IsEnabled = true;
             SetupPrevStepBtn.IsEnabled = true;
+            SetupRuntimeFlavorCombo.IsEnabled = true;
             SetupCancelDownloadBtn.Visibility = Visibility.Collapsed;
+            SetupSwitchMirrorBtn.Visibility = Visibility.Collapsed;
+        }
+
+        if (shouldRestartWithNewMirror)
+        {
+            await RunSetupDownloadAsync();
         }
     }
 
@@ -891,17 +986,102 @@ public sealed partial class MainWindow : Window
             PendingListPanel.Children.Add(BuildPendingRow(item, i == 0, waitingLong));
         }
 
-        EngModelText.Text = $"模型包：{(string.IsNullOrEmpty(snap.ModelPackId) ? "manbo-v4-fp32" : snap.ModelPackId)}";
-        EngProviderText.Text = $"执行提供程序：{(string.IsNullOrEmpty(snap.ExecutionProvider) ? "—" : snap.ExecutionProvider)}";
-        EngVramDetailText.Text = _lastCoreStatus != null && _lastCoreStatus.VramTotalMb > 0
-            ? $"整卡显存：{_lastCoreStatus.VramUsedMb} / {_lastCoreStatus.VramTotalMb} MiB" : "整卡显存：—";
-        EngPidText.Text = _lastCoreStatus != null
-            ? $"进程：Core PID={_lastCoreStatus.CorePid} · Worker PID={_lastCoreStatus.WorkerPid}" : "进程：—";
-        string fc = snap.LastFirstChunkMs > 0 ? $"{snap.LastFirstChunkMs:F0} ms" : "—";
-        string s2p = snap.LastSendToPlayMs > 0 ? $"{snap.LastSendToPlayMs:F0} ms" : "—";
-        string rtf = snap.LastRtf > 0 ? $"{snap.LastRtf:F2}" : "—";
-        EngMetricsText.Text = $"最近指标：合成首包 {fc} · 发送至起播 {s2p} · RTF {rtf}";
-        EngFaultText.Text = string.IsNullOrEmpty(_lastCoreStatus?.LastError) ? "故障信息：无" : $"故障信息：{_lastCoreStatus.LastError}";
+        // ---- Engine Dashboard bindings ----
+        var okBrush = new SolidColorBrush(Color.FromArgb(255, 76, 195, 138));
+        var blueBrush = new SolidColorBrush(Color.FromArgb(255, 96, 178, 255));
+        var amberBrush = new SolidColorBrush(Color.FromArgb(255, 245, 158, 11));
+        var redBrush = new SolidColorBrush(Color.FromArgb(255, 248, 113, 113));
+        var grayBrush = new SolidColorBrush(Color.FromArgb(255, 156, 163, 175));
+
+        EngStatusBadgeText.Text = engLabel;
+        EngStatusDot.Fill = snap.EngineStatus switch
+        {
+            EngineStatus.Ready => okBrush,
+            EngineStatus.Synthesizing => blueBrush,
+            EngineStatus.WarmingUp or EngineStatus.Unloading => amberBrush,
+            EngineStatus.Fault => redBrush,
+            _ => grayBrush
+        };
+
+        string provFull = string.IsNullOrEmpty(snap.ExecutionProvider) ? (_lastCoreStatus?.ExecutionProvider ?? "") : snap.ExecutionProvider;
+        if (provFull.Contains("CUDA", StringComparison.OrdinalIgnoreCase))
+        {
+            EngKpiBackend.Text = "CUDA";
+            EngKpiBackend.Foreground = okBrush;
+            EngKpiBackendSub.Text = provFull.Contains("6/6") || provFull.Contains("all 6") ? "NVIDIA GPU · 6/6 模型" : provFull;
+        }
+        else if (provFull.Contains("CPU", StringComparison.OrdinalIgnoreCase))
+        {
+            EngKpiBackend.Text = "CPU";
+            EngKpiBackend.Foreground = blueBrush;
+            EngKpiBackendSub.Text = provFull;
+        }
+        else
+        {
+            EngKpiBackend.Text = "—";
+            EngKpiBackendSub.Text = "等待引擎预热";
+        }
+
+        EngKpiFirstChunk.Text = snap.LastFirstChunkMs > 0 ? $"{snap.LastFirstChunkMs:F0} ms" : "—";
+        EngKpiSendToPlay.Text = snap.LastSendToPlayMs > 0 ? $"{snap.LastSendToPlayMs:F0} ms" : "—";
+        if (snap.LastRtf > 0)
+        {
+            EngKpiRtf.Text = $"{snap.LastRtf:F2}×";
+            EngKpiRtf.Foreground = snap.LastRtf < 1.0 ? okBrush : amberBrush;
+        }
+        else
+        {
+            EngKpiRtf.Text = "—";
+        }
+        EngKpiStepsSub.Text = $"CFM {_settings.SampleSteps} 步 · 48 kHz";
+
+        if (_lastCoreStatus != null && _lastCoreStatus.VramTotalMb > 0)
+        {
+            double pct = Math.Clamp(_lastCoreStatus.VramUsedMb * 100.0 / _lastCoreStatus.VramTotalMb, 0, 100);
+            EngVramDetailText.Text = $"{_lastCoreStatus.VramUsedMb:N0} / {_lastCoreStatus.VramTotalMb:N0} MiB";
+            EngVramPctText.Text = $"{pct:F0}%";
+            EngVramBar.Value = pct;
+            EngVramBar.Foreground = pct >= 88 ? redBrush : pct >= 70 ? amberBrush : okBrush;
+        }
+        else if (provFull.Contains("CPU", StringComparison.OrdinalIgnoreCase))
+        {
+            EngVramDetailText.Text = "CPU 模式（未使用 GPU 显存）";
+            EngVramPctText.Text = "0%";
+            EngVramBar.Value = 0;
+        }
+        else
+        {
+            EngVramDetailText.Text = "—";
+            EngVramPctText.Text = "—";
+            EngVramBar.Value = 0;
+        }
+
+        EngDevicePolicyText.Text = _settings.ExecutionDevice switch
+        {
+            ExecutionDeviceMode.Cpu => $"仅 CPU（{(_settings.CpuThreads > 0 ? $"{_settings.CpuThreads} 线程" : "自动线程")}）",
+            ExecutionDeviceMode.Cuda => "强制 CUDA（NVIDIA GPU）",
+            _ => "自动（优先 CUDA，无 N 卡切 CPU）"
+        };
+
+        EngModelText.Text = string.IsNullOrEmpty(snap.ModelPackId) ? "manbo-v4-split-p1" : snap.ModelPackId;
+        EngPrecisionText.Text = snap.ModelPackId.Contains("fp16", StringComparison.OrdinalIgnoreCase)
+            ? "FP16 混合精度（v4 LoRA）"
+            : "FP32 + GPT FP16（v4 LoRA）";
+        EngProviderText.Text = string.IsNullOrEmpty(provFull) ? "—" : provFull;
+
+        bool coreUp = _lastCoreStatus != null && _lastCoreStatus.CorePid > 0;
+        bool workerUp = _lastCoreStatus != null && _lastCoreStatus.WorkerPid > 0;
+        EngCoreDot.Fill = coreUp ? okBrush : grayBrush;
+        EngCorePidText.Text = coreUp ? $"PID {_lastCoreStatus!.CorePid} · 在线" : "未连接";
+        EngWorkerDot.Fill = workerUp ? okBrush : grayBrush;
+        EngWorkerPidText.Text = workerUp ? $"PID {_lastCoreStatus!.WorkerPid} · 运行中" : "已释放";
+
+        bool hasFault = !string.IsNullOrEmpty(_lastCoreStatus?.LastError) || snap.PauseReasons.HasFault();
+        EngFaultText.Text = hasFault
+            ? $"✗ 故障：{_lastCoreStatus?.LastError ?? snap.PauseReasons.ToDisplayText()}"
+            : "✓ 引擎运行正常，当前无故障";
+        EngFaultText.Foreground = hasFault ? redBrush : okBrush;
+        EngRecoverBtn.Visibility = hasFault ? Visibility.Visible : Visibility.Collapsed;
         EngUnloadBtn.IsEnabled = snap.CanUnloadEngine && snap.EngineStatus is EngineStatus.Ready;
 
         _tray.UpdateTooltip($"MamboTTS Live · {engLabel} · 待播 {snap.PendingMessages.Count}/{snap.MaxPendingCapacity}");
@@ -1103,6 +1283,106 @@ public sealed partial class MainWindow : Window
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = dir, UseShellExecute = true });
         }
         catch { }
+    }
+
+    private readonly List<string> _perfTraces = new();
+
+    private void EngVerboseToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_isLoadingUi) return;
+        bool on = EngVerboseToggle.IsOn;
+        _settings.VerboseLogging = on;
+        AppLogger.VerboseEnabled = on;
+        _settingsStore.Save(_settings);
+        EngVerboseCard.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        AppLogger.Info("Diagnostics", $"Verbose latency profiling {(on ? "ENABLED" : "DISABLED")}");
+    }
+
+    private void EngClearPerfBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _perfTraces.Clear();
+        EngPerfLogText.Text = "已清空记录。发送任意播报文本后，此处将实时显示逐阶段耗时明细。";
+        EngPerfSummaryText.Text = "等待下一次合成… 详细耗时同步写入 app.log（[DEBUG]）与 core.log（[VERBOSE]）。";
+    }
+
+    private void OnVerbosePerfReceived(string json)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                string type = root.TryGetProperty("type", out var tp) ? tp.GetString() ?? "" : "";
+                string ts = DateTime.Now.ToString("HH:mm:ss.fff");
+
+                if (type == "clause")
+                {
+                    ulong msgId = root.GetProperty("msg_id").GetUInt64();
+                    int clause = root.GetProperty("clause").GetInt32();
+                    int clauses = root.GetProperty("clauses").GetInt32();
+                    int chars = root.GetProperty("chars").GetInt32();
+                    int phones = root.GetProperty("phones").GetInt32();
+                    double fe = root.GetProperty("frontend_ms").GetDouble();
+                    double rob = root.GetProperty("roberta_ms").GetDouble();
+                    double pre = root.GetProperty("gpt_prefill_ms").GetDouble();
+                    double dec = root.GetProperty("gpt_decode_ms").GetDouble();
+                    int gptSteps = root.GetProperty("gpt_steps").GetInt32();
+                    double encp = root.GetProperty("encp_ms").GetDouble();
+                    int melFrames = root.GetProperty("mel_frames").GetInt32();
+                    double cfm = root.GetProperty("cfm_ms").GetDouble();
+                    int cfmChunks = root.GetProperty("cfm_chunks").GetInt32();
+                    int cfmSteps = root.GetProperty("cfm_steps").GetInt32();
+                    double hifi = root.GetProperty("hifigan_ms").GetDouble();
+                    double post = root.GetProperty("post_ms").GetDouble();
+                    double total = Math.Max(0.01, root.GetProperty("total_ms").GetDouble());
+                    double audioSec = root.GetProperty("audio_sec").GetDouble();
+                    double rtf = root.GetProperty("rtf").GetDouble();
+
+                    // Update proportional bar
+                    PerfColFrontend.Width = new GridLength(Math.Max(0.1, fe), GridUnitType.Star);
+                    PerfColRoberta.Width = new GridLength(Math.Max(0.1, rob), GridUnitType.Star);
+                    PerfColPrefill.Width = new GridLength(Math.Max(0.1, pre), GridUnitType.Star);
+                    PerfColDecode.Width = new GridLength(Math.Max(0.1, dec), GridUnitType.Star);
+                    PerfColEncp.Width = new GridLength(Math.Max(0.1, encp), GridUnitType.Star);
+                    PerfColCfm.Width = new GridLength(Math.Max(0.1, cfm), GridUnitType.Star);
+                    PerfColHifi.Width = new GridLength(Math.Max(0.1, hifi), GridUnitType.Star);
+
+                    string Pct(double v) => $"{Math.Round(v / total * 100)}%";
+                    string FmtMs(double v) => v >= 100 ? $"{v:F0}ms" : $"{v:F1}ms";
+                    PerfLblFrontend.Text = $"前端 {FmtMs(fe)} ({Pct(fe)})";
+                    PerfLblRoberta.Text = $"RoBERTa {FmtMs(rob)} ({Pct(rob)})";
+                    PerfLblPrefill.Text = $"GPT预填 {FmtMs(pre)} ({Pct(pre)})";
+                    PerfLblDecode.Text = $"GPT解码 {FmtMs(dec)} ({Pct(dec)}·{gptSteps}步)";
+                    PerfLblEncp.Text = $"SoVITS {FmtMs(encp)} ({Pct(encp)})";
+                    PerfLblCfm.Text = $"CFM {FmtMs(cfm)} ({Pct(cfm)}·{cfmSteps}步)";
+                    PerfLblHifi.Text = $"HiFi-GAN {FmtMs(hifi)} ({Pct(hifi)})";
+                    PerfLblPost.Text = $"后处理 {FmtMs(post)}";
+
+                    double msPerTok = gptSteps > 0 ? dec / gptSteps : 0;
+                    EngPerfSummaryText.Text = $"最近分句：#{msgId} ({clause}/{clauses}) · {chars}字/{phones}音素 · GPT {gptSteps}步({msPerTok:F1}ms/tok) · Mel {melFrames}帧 · 总 {total:F1}ms / 音频 {audioSec:F2}s (RTF {rtf:F2})";
+
+                    string line = $"[{ts}] #{msgId} [{clause}/{clauses}] {chars}字/{phones}ph | 总={total:F1}ms 音频={audioSec:F2}s RTF={rtf:F2} | FE={fe:F1} RoBERTa={rob:F1} Pre={pre:F1} Dec={dec:F1}({gptSteps}t) Encp={encp:F1} CFM={cfm:F1}({cfmSteps}s×{cfmChunks}) HiFi={hifi:F1}";
+                    _perfTraces.Insert(0, line);
+                }
+                else if (type == "summary")
+                {
+                    ulong msgId = root.GetProperty("msg_id").GetUInt64();
+                    int clauses = root.GetProperty("clauses").GetInt32();
+                    double fc = root.GetProperty("first_chunk_ms").GetDouble();
+                    double tot = root.GetProperty("total_synth_ms").GetDouble();
+                    double sec = root.GetProperty("audio_sec").GetDouble();
+                    double rtf = root.GetProperty("rtf").GetDouble();
+                    uint frames = root.GetProperty("pcm_frames").GetUInt32();
+                    string line = $"[{ts}] #{msgId} [汇总] {clauses}句 | 首包={fc:F1}ms 总合成={tot:F1}ms 音频={sec:F2}s RTF={rtf:F2} PCM帧={frames}";
+                    _perfTraces.Insert(0, line);
+                }
+
+                if (_perfTraces.Count > 30) _perfTraces.RemoveRange(30, _perfTraces.Count - 30);
+                if (_perfTraces.Count > 0) EngPerfLogText.Text = string.Join(Environment.NewLine, _perfTraces);
+            }
+            catch { }
+        });
     }
 
     private void OpenLogsDirBtn_Click(object sender, RoutedEventArgs e)
@@ -1465,6 +1745,8 @@ public sealed partial class MainWindow : Window
         SetOverlaySendMode.SelectedIndex = _settings.OverlaySendMode == "CtrlEnterToSend" ? 1 : 0;
         SetOverlayHistoryBrowse.IsOn = _settings.OverlayHistoryBrowseEnabled;
         SetOverlayEscToHide.IsOn = _settings.OverlayEscToHide;
+        EngVerboseToggle.IsOn = _settings.VerboseLogging;
+        EngVerboseCard.Visibility = _settings.VerboseLogging ? Visibility.Visible : Visibility.Collapsed;
 
         SetOverlayMargin.Value = Math.Clamp(_settings.OverlayBottomMarginDip, 16, 300);
         SetQueueCap.Value = _settings.MaxPendingCapacity;

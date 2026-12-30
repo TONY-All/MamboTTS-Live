@@ -90,3 +90,61 @@ func TestM4StepSweepAndVramRelease(t *testing.T) {
 		t.Logf("[steps=%d] VRAM after Close(): %d / %d MiB", steps, uAfter, tot)
 	}
 }
+
+func TestGpuIoBindingProfile(t *testing.T) {
+	packDir := os.Getenv("MAMBO_PACK_DIR")
+	if packDir == "" {
+		t.Skip("MAMBO_PACK_DIR not set")
+	}
+	ortDll := os.Getenv("MAMBO_ORT_DLL")
+	if ortDll == "" {
+		t.Skip("MAMBO_ORT_DLL not set")
+	}
+
+	u0, tot := queryGpuVramMB()
+	tLoad := time.Now()
+	eng, err := NewEngine(Config{
+		PackDir:     packDir,
+		ORTDllPath:  ortDll,
+		ExtraDllDir: os.Getenv("MAMBO_EXTRA_DLL_DIR"),
+		UseCUDA:     true,
+		SampleSteps: 16,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	tWarm := time.Now()
+	if err := eng.Warmup(context.Background()); err != nil {
+		t.Fatalf("Warmup: %v", err)
+	}
+	uLoaded, _ := queryGpuVramMB()
+	t.Logf("Loaded in %v | Warmup in %v | cudaMem=%v | VRAM=%d/%d MiB (+%d MiB)",
+		tWarm.Sub(tLoad), time.Since(tWarm), eng.cudaMem != nil, uLoaded, tot, int64(uLoaded)-int64(u0))
+
+	cases := []string{
+		"你好你好",
+		"我给你们带点补给",
+		"今天用 UE5 做第 3 个测试。",
+		"连接已经建立，现在开始测试长句子的停顿与连贯效果。",
+	}
+	for _, txt := range cases {
+		_, err := eng.SynthesizeWithProfile(context.Background(), txt, 1.0, 1234, func(pcm []float32, _ uint64) error {
+			if len(pcm) == 0 {
+				t.Errorf("empty pcm for %q", txt)
+			}
+			return nil
+		}, func(p ClauseProfile) {
+			msPerTok := 0.0
+			if p.GptSteps > 0 {
+				msPerTok = p.GptDecodeMs / float64(p.GptSteps)
+			}
+			t.Logf("  [%q] total=%.0fms audio=%.2fs RTF=%.2f | RoBERTa=%.0f Pre=%.0f GptDec=%.0f(%dt,%.1fms/t) Encp=%.0f CFM=%.0f(%ds) HiFi=%.0f",
+				txt, p.TotalMs, p.AudioSec, p.RTF, p.RobertaMs, p.GptPrefillMs, p.GptDecodeMs, p.GptSteps, msPerTok, p.EncpMs, p.CfmMs, p.CfmSteps, p.HifiGanMs)
+		})
+		if err != nil {
+			t.Fatalf("Synthesize(%q): %v", txt, err)
+		}
+	}
+}

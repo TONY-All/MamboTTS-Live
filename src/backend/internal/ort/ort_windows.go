@@ -59,7 +59,10 @@ const (
 	slotGetDimensions                        = 62
 	slotGetTensorShapeElementCount           = 64
 	slotGetTensorTypeAndShape                = 65
+	slotCreateMemoryInfo                     = 68
 	slotCreateCpuMemoryInfo                  = 69
+	slotAllocatorFree                        = 76
+	slotGetAllocatorWithDefaultOptions       = 78
 	slotReleaseEnv                           = 92
 	slotReleaseStatus                        = 93
 	slotReleaseMemoryInfo                    = 94
@@ -70,6 +73,16 @@ const (
 	slotReleaseSessionOptions                = 100
 	slotGetAvailableProviders                = 125
 	slotReleaseAvailableProviders            = 126
+	slotRunWithBinding                       = 133
+	slotCreateIoBinding                      = 134
+	slotReleaseIoBinding                     = 135
+	slotBindInput                            = 136
+	slotBindOutput                           = 137
+	slotBindOutputToDevice                   = 138
+	slotGetBoundOutputValues                 = 140
+	slotClearBoundInputs                     = 141
+	slotClearBoundOutputs                    = 142
+	slotSynchronizeBoundOutputs              = 203
 	slotAppendExecutionProviderCUDA_V2       = 204
 	slotCreateCUDAProviderOptions            = 205
 	slotUpdateCUDAProviderOptions            = 206
@@ -197,6 +210,24 @@ type MemoryInfo struct {
 func (a *API) CreateCpuMemoryInfo() (*MemoryInfo, error) {
 	var ptr uintptr
 	st := a.call(slotCreateCpuMemoryInfo, uintptr(OrtArenaAllocator), uintptr(OrtMemTypeDefault), uintptr(unsafe.Pointer(&ptr)))
+	if err := a.checkStatus(st); err != nil {
+		return nil, err
+	}
+	return &MemoryInfo{api: a, ptr: ptr}, nil
+}
+
+func (a *API) CreateCudaMemoryInfo(deviceID int) (*MemoryInfo, error) {
+	cName := append([]byte("Cuda"), 0)
+	var ptr uintptr
+	st := a.call(
+		slotCreateMemoryInfo,
+		uintptr(unsafe.Pointer(&cName[0])),
+		uintptr(OrtArenaAllocator),
+		uintptr(deviceID),
+		uintptr(OrtMemTypeDefault),
+		uintptr(unsafe.Pointer(&ptr)),
+	)
+	runtime.KeepAlive(cName)
 	if err := a.checkStatus(st); err != nil {
 		return nil, err
 	}
@@ -476,6 +507,96 @@ func (s *Session) Close() {
 		s.api.call(slotReleaseSession, s.ptr)
 		s.ptr = 0
 	}
+}
+
+type IoBinding struct {
+	api *API
+	ptr uintptr
+}
+
+func (s *Session) CreateIoBinding() (*IoBinding, error) {
+	var ptr uintptr
+	st := s.api.call(slotCreateIoBinding, s.ptr, uintptr(unsafe.Pointer(&ptr)))
+	if err := s.api.checkStatus(st); err != nil {
+		return nil, err
+	}
+	return &IoBinding{api: s.api, ptr: ptr}, nil
+}
+
+func (b *IoBinding) BindInput(name string, val *Value) error {
+	cName := append([]byte(name), 0)
+	st := b.api.call(slotBindInput, b.ptr, uintptr(unsafe.Pointer(&cName[0])), val.ptr)
+	runtime.KeepAlive(cName)
+	runtime.KeepAlive(val)
+	return b.api.checkStatus(st)
+}
+
+func (b *IoBinding) BindOutputToDevice(name string, mem *MemoryInfo) error {
+	cName := append([]byte(name), 0)
+	st := b.api.call(slotBindOutputToDevice, b.ptr, uintptr(unsafe.Pointer(&cName[0])), mem.ptr)
+	runtime.KeepAlive(cName)
+	runtime.KeepAlive(mem)
+	return b.api.checkStatus(st)
+}
+
+func (b *IoBinding) ClearBoundInputs() {
+	if b != nil && b.ptr != 0 {
+		b.api.call(slotClearBoundInputs, b.ptr)
+	}
+}
+
+func (b *IoBinding) ClearBoundOutputs() {
+	if b != nil && b.ptr != 0 {
+		b.api.call(slotClearBoundOutputs, b.ptr)
+	}
+}
+
+func (b *IoBinding) SynchronizeOutputs() error {
+	return b.api.checkStatus(b.api.call(slotSynchronizeBoundOutputs, b.ptr))
+}
+
+func (b *IoBinding) GetBoundOutputValues() ([]*Value, error) {
+	var allocPtr uintptr
+	if err := b.api.checkStatus(b.api.call(slotGetAllocatorWithDefaultOptions, uintptr(unsafe.Pointer(&allocPtr)))); err != nil {
+		return nil, err
+	}
+	var outArrPtr uintptr
+	var count uintptr
+	st := b.api.call(slotGetBoundOutputValues, b.ptr, allocPtr, uintptr(unsafe.Pointer(&outArrPtr)), uintptr(unsafe.Pointer(&count)))
+	if err := b.api.checkStatus(st); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if outArrPtr != 0 {
+			_ = b.api.checkStatus(b.api.call(slotAllocatorFree, allocPtr, outArrPtr))
+		}
+	}()
+	n := int(count)
+	outs := make([]*Value, n)
+	if n > 0 && outArrPtr != 0 {
+		ptrs := unsafe.Slice((*uintptr)(unsafe.Pointer(outArrPtr)), n)
+		for i := 0; i < n; i++ {
+			outs[i] = &Value{api: b.api, ptr: ptrs[i]}
+		}
+	}
+	return outs, nil
+}
+
+func (b *IoBinding) Close() {
+	if b != nil && b.ptr != 0 {
+		b.api.call(slotReleaseIoBinding, b.ptr)
+		b.ptr = 0
+	}
+}
+
+func (s *Session) RunWithBinding(runOpts *RunOptions, binding *IoBinding) error {
+	var roPtr uintptr
+	if runOpts != nil {
+		roPtr = runOpts.ptr
+	}
+	st := s.api.call(slotRunWithBinding, s.ptr, roPtr, binding.ptr)
+	runtime.KeepAlive(binding)
+	return s.api.checkStatus(st)
 }
 
 func cstrSlice(ss []string) ([][]byte, []uintptr) {

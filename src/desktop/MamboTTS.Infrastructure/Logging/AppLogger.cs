@@ -23,7 +23,18 @@ public static partial class AppLogger
     public static string AppLogPath => Path.Combine(AppPaths.LogsDir, "app.log");
     public static string CoreLogPath => Path.Combine(AppPaths.LogsDir, "core.log");
 
+    /// <summary>
+    /// When enabled, writes detailed per-stage synthesis timing traces ([DEBUG] / [VERBOSE]) to app.log and core.log.
+    /// Can be toggled live at runtime without restarting the engine.
+    /// </summary>
+    public static volatile bool VerboseEnabled;
+
     public static void Info(string category, string message) => WriteLine(AppLock, AppLogPath, "INFO", category, message);
+    public static void Debug(string category, string message)
+    {
+        if (!VerboseEnabled) return;
+        WriteLine(AppLock, AppLogPath, "DEBUG", category, message);
+    }
     public static void Warn(string category, string message) => WriteLine(AppLock, AppLogPath, "WARN", category, message);
     public static void Error(string category, string message, Exception? ex = null)
     {
@@ -45,6 +56,12 @@ public static partial class AppLogger
     {
         if (string.IsNullOrWhiteSpace(line)) return;
         WriteLine(CoreLock, CoreLogPath, "CORE", "Backend", line.TrimEnd());
+    }
+
+    public static void WriteCoreVerbose(string line)
+    {
+        if (!VerboseEnabled || string.IsNullOrWhiteSpace(line)) return;
+        WriteLine(CoreLock, CoreLogPath, "VERBOSE", "Backend", line.TrimEnd());
     }
 
     private static void WriteLine(object gate, string path, string level, string category, string message)

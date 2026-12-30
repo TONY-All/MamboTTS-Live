@@ -39,6 +39,7 @@ public sealed class PlaybackQueueCoordinator
     private uint _synthesizingAttempt;
     private readonly Dictionary<ulong, List<PcmChunkEvent>> _prefetchBuffers = new();
     private readonly Dictionary<ulong, Stopwatch> _sendTimers = new();
+    private readonly Dictionary<ulong, double> _firstPcmMs = new();
     private PauseReasons _pauseReasons = PauseReasons.None;
 
     private double _lastFirstChunkMs;
@@ -49,6 +50,7 @@ public sealed class PlaybackQueueCoordinator
 
     public event Action<QueueSnapshot>? StateChanged;
     public event Action<string, bool>? ToastRequested;
+    public event Action<string, string>? DebugTrace;
 
     public PlaybackQueueCoordinator(
         ISynthesisClient client,
@@ -170,6 +172,7 @@ public sealed class PlaybackQueueCoordinator
         }
 
         EmitState();
+        DebugTrace?.Invoke("Queue", $"Submit msg={msg.Id} graphemes={graphemes} speed={msg.Speed:F2} dispatchNow={shouldDispatch} pending={_pending.Count}");
         if (shouldDispatch) await DispatchSynthesisAsync(msg, dispatchEpoch);
         return new SubmitResult(true, msg.Id, "");
     }
@@ -382,6 +385,7 @@ public sealed class PlaybackQueueCoordinator
             _pending.Clear();
             _prefetchBuffers.Clear();
             _sendTimers.Clear();
+            _firstPcmMs.Clear();
             _synthesizingMessageId = 0;
             _lastNotice = "已全部停止并清空队列";
         }
@@ -392,6 +396,12 @@ public sealed class PlaybackQueueCoordinator
 
     private async Task DispatchSynthesisAsync(SpeechMessage msg, ulong epoch)
     {
+        double queueWaitMs = 0;
+        lock (_lock)
+        {
+            if (_sendTimers.TryGetValue(msg.Id, out var sw)) queueWaitMs = sw.Elapsed.TotalMilliseconds;
+        }
+        DebugTrace?.Invoke("Queue", $"Dispatch msg={msg.Id} ep={epoch} att={msg.Attempt} queue_wait_ms={queueWaitMs:F2}");
         var (accepted, err) = await _client.SynthesizeAsync(epoch, msg.Id, msg.Attempt, msg.SynthText, msg.Speed);
         if (!accepted) HandleSynthFailure(msg.Id, err, isOom: false);
     }
@@ -399,9 +409,16 @@ public sealed class PlaybackQueueCoordinator
     private void OnPcmChunk(PcmChunkEvent chunk)
     {
         bool feedPlayer = false;
+        string? firstPcmTrace = null;
         lock (_lock)
         {
             if (chunk.Epoch < _epoch) return;
+            if (chunk.IsTaskStart && _sendTimers.TryGetValue(chunk.MessageId, out var sw) && !_firstPcmMs.ContainsKey(chunk.MessageId))
+            {
+                double elapsed = sw.Elapsed.TotalMilliseconds;
+                _firstPcmMs[chunk.MessageId] = elapsed;
+                firstPcmTrace = $"FirstPcm msg={chunk.MessageId} ep={chunk.Epoch} seq={chunk.Sequence} samples={chunk.Samples.Length} send_to_first_pcm_ms={elapsed:F2}";
+            }
             if (_current != null && chunk.MessageId == _current.Id && chunk.Attempt == _current.Attempt)
             {
                 if (chunk.IsTaskEnd) _current.AudioEndReceived = true;
@@ -418,11 +435,13 @@ public sealed class PlaybackQueueCoordinator
                 if (chunk.IsTaskEnd) _pending.First(x => x.Id == chunk.MessageId).AudioEndReceived = true;
             }
         }
+        if (firstPcmTrace != null) DebugTrace?.Invoke("Audio", firstPcmTrace);
         if (feedPlayer) _player.EnqueuePcm(chunk);
     }
 
     private void OnFirstAudioPlayed(ulong epoch, ulong msgId)
     {
+        string? playTrace = null;
         lock (_lock)
         {
             if (_current != null && _current.Id == msgId)
@@ -433,26 +452,36 @@ public sealed class PlaybackQueueCoordinator
                 {
                     _current.SendToPlayMs = sw.Elapsed.TotalMilliseconds;
                     _lastSendToPlayMs = _current.SendToPlayMs;
+                    double pcmToPlayMs = _firstPcmMs.TryGetValue(msgId, out var fp) ? Math.Max(0, _current.SendToPlayMs - fp) : 0;
+                    playTrace = $"FirstAudioPlayed msg={msgId} send_to_play_ms={_current.SendToPlayMs:F2} wasapi_start_ms={pcmToPlayMs:F2}";
                 }
             }
         }
+        if (playTrace != null) DebugTrace?.Invoke("Audio", playTrace);
         EmitState();
     }
 
     private void OnTaskPlaybackCompleted(ulong epoch, ulong msgId)
     {
         bool advanced = false;
+        string? doneTrace = null;
         lock (_lock)
         {
             if (_current != null && _current.Id == msgId)
             {
+                if (_sendTimers.TryGetValue(msgId, out var sw))
+                {
+                    doneTrace = $"PlaybackDone msg={msgId} total_e2e_ms={sw.Elapsed.TotalMilliseconds:F2} played_samples={_player.CurrentPlayedSamples}";
+                }
                 _current.Status = MessageStatus.Completed;
                 _history.UpdateTerminal((long)msgId, MessageStatus.Completed, true, "播放完成");
                 _sendTimers.Remove(msgId);
+                _firstPcmMs.Remove(msgId);
                 _current = null;
                 advanced = true;
             }
         }
+        if (doneTrace != null) DebugTrace?.Invoke("Audio", doneTrace);
         EmitState();
         if (advanced) _ = AdvanceQueueIfIdleAsync();
     }
@@ -478,6 +507,7 @@ public sealed class PlaybackQueueCoordinator
                         _lastTotalSynthMs = ev.TotalSynthMs;
                         double dur = ev.TotalSamples / 48000.0;
                         _lastRtf = dur > 0 ? (ev.TotalSynthMs / 1000.0) / dur : 0;
+                        DebugTrace?.Invoke("Synth", $"SynthDone msg={ev.MessageId} first_chunk_ms={ev.FirstChunkMs:F2} total_synth_ms={ev.TotalSynthMs:F2} audio_sec={dur:F3} rtf={_lastRtf:F3} provider={ev.ExecutionProvider}");
                         if (msg == _current) triggerPrefetch = true;
                     }
                 }

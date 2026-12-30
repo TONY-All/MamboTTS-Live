@@ -62,6 +62,9 @@ public sealed class AppSettings
     public string ModelPackDir { get; set; } = "";
     public string RuntimeDir { get; set; } = "";
     public string ResourceManifestUrl { get; set; } = "https://www.modelscope.cn/models/tonyall/MamboTTS-Live-Models/resolve/master/resource_manifest.json";
+
+    // 8. 诊断与调试
+    public bool VerboseLogging { get; set; } = false; // Debug/Verbose 延迟剖析模式
 }
 
 

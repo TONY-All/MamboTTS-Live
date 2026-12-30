@@ -45,6 +45,7 @@ public sealed class CoreSynthesisClient : ISynthesisClient
 
     public event Action<EngineEventArgs>? EngineEventReceived;
     public event Action<PcmChunkEvent>? PcmChunkReceived;
+    public event Action<string>? VerbosePerfReceived;
 
     public CoreSynthesisClient(CoreClientOptions options)
     {
@@ -141,8 +142,8 @@ public sealed class CoreSynthesisClient : ISynthesisClient
         };
         AppLogger.Info("CoreClient", $"Launching MamboCore: cuda={_options.UseCuda} steps={_options.SampleSteps} cpuThreads={_options.CpuThreads} pack={_options.PackDir}");
         _coreProcess = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {coreExe}");
-        _coreProcess.ErrorDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) AppLogger.WriteCore(e.Data); };
-        _coreProcess.OutputDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) AppLogger.WriteCore(e.Data); };
+        _coreProcess.ErrorDataReceived += (_, e) => HandleCoreProcessLog(e.Data);
+        _coreProcess.OutputDataReceived += (_, e) => HandleCoreProcessLog(e.Data);
         _coreProcess.BeginErrorReadLine();
         _coreProcess.BeginOutputReadLine();
         if (_jobHandle != IntPtr.Zero)
@@ -245,6 +246,7 @@ public sealed class CoreSynthesisClient : ISynthesisClient
     public async Task<(bool Accepted, string Error)> SynthesizeAsync(ulong epoch, ulong messageId, uint attempt, string text, float speed = 1.0f, CancellationToken ct = default)
     {
         if (_grpc == null) return (false, "Core 未连接");
+        var sw = Stopwatch.StartNew();
         var res = await _grpc.SynthesizeAsync(new SynthesizeRequest
         {
             SessionId = SessionId,
@@ -254,7 +256,30 @@ public sealed class CoreSynthesisClient : ISynthesisClient
             Text = text,
             Speed = speed
         }, cancellationToken: ct);
+        sw.Stop();
+        AppLogger.Debug("IPC", $"SynthesizeAsync msg={messageId} ep={epoch} att={attempt} accepted={res.Accepted} grpc_ms={sw.Elapsed.TotalMilliseconds:F2}");
         return (res.Accepted, res.ErrorMessage);
+    }
+
+    private void HandleCoreProcessLog(string? line)
+    {
+        if (string.IsNullOrEmpty(line)) return;
+        const string perfPrefix = "[VERBOSE][PERF] ";
+        if (line.StartsWith(perfPrefix, StringComparison.Ordinal))
+        {
+            if (AppLogger.VerboseEnabled)
+            {
+                AppLogger.WriteCoreVerbose(line);
+                try { VerbosePerfReceived?.Invoke(line[perfPrefix.Length..]); } catch { }
+            }
+            return;
+        }
+        if (line.StartsWith("[VERBOSE]", StringComparison.Ordinal))
+        {
+            AppLogger.WriteCoreVerbose(line);
+            return;
+        }
+        AppLogger.WriteCore(line);
     }
 
     public async Task CancelAsync(ulong messageId, uint attempt, CancellationToken ct = default)

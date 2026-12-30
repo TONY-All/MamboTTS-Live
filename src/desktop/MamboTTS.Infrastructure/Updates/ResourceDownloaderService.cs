@@ -5,12 +5,15 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace MamboTTS.Infrastructure.Updates;
 
 public sealed record DownloadProgress(double Percent, string StatusText);
 
 public sealed record MirrorProbeResult(string Id, string Label, string Url, int LatencyMs, bool Reachable);
+
+public sealed record PyPiMirrorInfo(string Id, string Label, string SimpleBaseUrl, string PackagesBaseUrl);
 
 public enum RuntimeMirrorMode
 {
@@ -34,6 +37,17 @@ public static class ResourceDownloaderService
 
     public const string HuggingFaceManifestUrl =
         "https://huggingface.co/tony-all/MamboTTS-Live-Models/resolve/main/resource_manifest.json";
+
+    public static readonly IReadOnlyList<PyPiMirrorInfo> PyPiMirrors = new[]
+    {
+        new PyPiMirrorInfo("tuna", "清华 TUNA", "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple/", "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/"),
+        new PyPiMirrorInfo("tencent", "腾讯云 Tencent", "https://mirrors.cloud.tencent.com/pypi/simple/", "https://mirrors.cloud.tencent.com/pypi/packages/"),
+        new PyPiMirrorInfo("aliyun", "阿里云 Aliyun", "https://mirrors.aliyun.com/pypi/simple/", "https://mirrors.aliyun.com/pypi/packages/"),
+        new PyPiMirrorInfo("huawei", "华为云 Huawei", "https://repo.huaweicloud.com/repository/pypi/simple/", "https://repo.huaweicloud.com/repository/pypi/packages/"),
+        new PyPiMirrorInfo("ustc", "中科大 USTC", "https://mirrors.ustc.edu.cn/pypi/simple/", "https://mirrors.ustc.edu.cn/pypi/packages/"),
+        new PyPiMirrorInfo("bfsu", "北外 BFSU", "https://mirrors.bfsu.edu.cn/pypi/web/simple/", "https://mirrors.bfsu.edu.cn/pypi/web/packages/"),
+        new PyPiMirrorInfo("pypi", "PyPI Official", "https://pypi.org/simple/", "https://files.pythonhosted.org/packages/")
+    };
 
     private const int DefaultThreadsPerFile = 4;
     private const int MaxConcurrentPackages = 3;
@@ -92,15 +106,13 @@ public static class ResourceDownloaderService
     }
 
     /// <summary>
-    /// Concurrently probes runtime mirrors (TUNA PyPI vs Official PyPI) and returns measured latencies.
+    /// Concurrently probes all configured PyPI mirrors and returns measured latencies.
     /// </summary>
     public static async Task<IReadOnlyList<MirrorProbeResult>> ProbeRuntimeMirrorsAsync(CancellationToken ct = default)
     {
-        var targets = new (string Id, string Label, string Url)[]
-        {
-            ("cn", "TUNA PyPI", "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple/onnxruntime-gpu/"),
-            ("global", "PyPI Official", "https://pypi.org/simple/onnxruntime-gpu/")
-        };
+        var targets = PyPiMirrors
+            .Select(m => (m.Id, m.Label, m.SimpleBaseUrl + "onnxruntime-gpu/"))
+            .ToArray();
         return await ProbeAllAsync(targets, ct).ConfigureAwait(false);
     }
 
@@ -140,16 +152,31 @@ public static class ResourceDownloaderService
     }
 
     /// <summary>
-    /// Downloads ALL needed packages (shared-v4 + voice-manbo + 6 official ORT/CUDA wheels) IN PARALLEL,
+    /// Downloads ALL needed packages (shared-v4 + voice-manbo + official ORT/CUDA wheels) IN PARALLEL,
     /// with 4-thread segmented acceleration per large file, .part/.seg resumable cache, and SHA-256 verification.
     /// </summary>
-    public static async Task DownloadAllNeededInParallelAsync(
+    public static Task DownloadAllNeededInParallelAsync(
         string manifestUrl,
         string voiceModelTargetDir,
         string runtimeTargetDir,
         bool needModel,
         bool needRuntime,
         RuntimeMirrorMode runtimeMirrorMode,
+        IProgress<DownloadProgress>? progress = null,
+        CancellationToken ct = default,
+        RuntimePackageFlavor runtimeFlavor = RuntimePackageFlavor.CudaGpu) =>
+        DownloadAllNeededInParallelAsync(
+            manifestUrl, voiceModelTargetDir, runtimeTargetDir, needModel, needRuntime,
+            runtimeMirrorMode == RuntimeMirrorMode.GlobalPyPiFirst ? "pypi" : "tuna",
+            progress, ct, runtimeFlavor);
+
+    public static async Task DownloadAllNeededInParallelAsync(
+        string manifestUrl,
+        string voiceModelTargetDir,
+        string runtimeTargetDir,
+        bool needModel,
+        bool needRuntime,
+        string runtimeMirrorId,
         IProgress<DownloadProgress>? progress = null,
         CancellationToken ct = default,
         RuntimePackageFlavor runtimeFlavor = RuntimePackageFlavor.CudaGpu)
@@ -164,7 +191,15 @@ public static class ResourceDownloaderService
 
         if (needModel)
         {
-            string json = await FetchManifestJsonWithFallbackAsync(manifestUrl, progress, ct).ConfigureAwait(false);
+            // For CUDA GPU flavor, automatically prefer FP16 mixed-precision manifest (50% smaller, 50% less VRAM, 4-6x faster in-game).
+            // For CPU-only flavor, keep FP32 manifest (avoids scalar FP16 emulation slowdown on CPUs without AVX-512 FP16).
+            string effectiveManifestUrl = manifestUrl;
+            if (runtimeFlavor == RuntimePackageFlavor.CudaGpu &&
+                effectiveManifestUrl.EndsWith("/resource_manifest.json", StringComparison.OrdinalIgnoreCase))
+            {
+                effectiveManifestUrl = effectiveManifestUrl[..^"/resource_manifest.json".Length] + "/resource_manifest_fp16.json";
+            }
+            string json = await FetchManifestJsonWithFallbackAsync(effectiveManifestUrl, progress, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
@@ -178,7 +213,9 @@ public static class ResourceDownloaderService
                     var urls = ReorderMirrorsByPreference(ExtractMirrors(sb), manifestUrl);
                     string sha = sb.TryGetProperty("sha256", out var s) ? (s.GetString() ?? "") : "";
                     long sz = sb.TryGetProperty("size_bytes", out var sbSz) ? sbSz.GetInt64() : 0;
-                    jobs.Add(new PackageDownloadJob("共享基模 shared-v4", urls, sha, sharedDir, "mambotts-shared-v4.zip", sz, ExtractDllsOnly: false));
+                    string zipName = runtimeFlavor == RuntimePackageFlavor.CudaGpu ? "mambotts-shared-v4-fp16.zip" : "mambotts-shared-v4.zip";
+                    string label = runtimeFlavor == RuntimePackageFlavor.CudaGpu ? "共享基模 shared-v4 (FP16)" : "共享基模 shared-v4";
+                    jobs.Add(new PackageDownloadJob(label, urls, sha, sharedDir, zipName, sz, ExtractDllsOnly: false));
                 }
             }
 
@@ -187,7 +224,9 @@ public static class ResourceDownloaderService
                 var urls = ReorderMirrorsByPreference(ExtractMirrors(mp), manifestUrl);
                 string sha = mp.TryGetProperty("sha256", out var s) ? (s.GetString() ?? "") : "";
                 long sz = mp.TryGetProperty("size_bytes", out var mpSz) ? mpSz.GetInt64() : 0;
-                jobs.Add(new PackageDownloadJob("曼波角色包", urls, sha, voiceModelTargetDir, "mambotts-voice-manbo-v4.zip", sz, ExtractDllsOnly: false));
+                string zipName = runtimeFlavor == RuntimePackageFlavor.CudaGpu ? "mambotts-voice-manbo-v4-fp16.zip" : "mambotts-voice-manbo-v4.zip";
+                string label = runtimeFlavor == RuntimePackageFlavor.CudaGpu ? "曼波角色包 (FP16)" : "曼波角色包";
+                jobs.Add(new PackageDownloadJob(label, urls, sha, voiceModelTargetDir, zipName, sz, ExtractDllsOnly: false));
             }
 
             if (needRuntime && root.TryGetProperty("runtime", out var rt))
@@ -206,29 +245,15 @@ public static class ResourceDownloaderService
         if (needRuntime)
         {
             var wheels = runtimeFlavor == RuntimePackageFlavor.CpuOnly ? OfficialCpuRuntimeWheels : OfficialRuntimeWheels;
-            progress?.Report(new DownloadProgress(0, $"正在并发解析官方 PyPI 运行库清单（{wheels.Length} 个包）..."));
-            using var metaHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
-            metaHttp.DefaultRequestHeaders.UserAgent.ParseAdd("MamboTTS-Live/1.0");
+            var orderedPyPi = OrderPyPiMirrors(runtimeMirrorId);
+            progress?.Report(new DownloadProgress(0, $"正在通过 {orderedPyPi[0].Label} 并发解析 PyPI 运行库清单（{wheels.Length} 个包）..."));
+            using var metaHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+            metaHttp.DefaultRequestHeaders.UserAgent.ParseAdd("MamboTTS-Live/1.1");
 
             var resolveTasks = wheels.Select(async w =>
             {
-                var (filename, officialUrl, sha256, size) = await ResolveWindowsWheelFromPyPiAsync(metaHttp, w.Package, w.PinnedVersion, ct).ConfigureAwait(false);
-                string? tunaUrl = officialUrl.StartsWith("https://files.pythonhosted.org/packages/", StringComparison.OrdinalIgnoreCase)
-                    ? "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/" + officialUrl["https://files.pythonhosted.org/packages/".Length..]
-                    : null;
-
-                var mirrors = new List<string>();
-                if (runtimeMirrorMode == RuntimeMirrorMode.ChinaTunaFirst)
-                {
-                    if (tunaUrl != null) mirrors.Add(tunaUrl);
-                    mirrors.Add(officialUrl);
-                }
-                else
-                {
-                    mirrors.Add(officialUrl);
-                    if (tunaUrl != null) mirrors.Add(tunaUrl);
-                }
-
+                var (filename, mirrors, sha256, size) = await ResolveWindowsWheelFromMirrorsAsync(
+                    metaHttp, w.Package, w.PinnedVersion, orderedPyPi, ct).ConfigureAwait(false);
                 return new PackageDownloadJob(w.Package, mirrors, sha256, runtimeTargetDir, filename, size, ExtractDllsOnly: true);
             });
 
@@ -556,6 +581,125 @@ public static class ResourceDownloaderService
             }
             return;
         }
+    }
+
+    private static readonly Regex Pep503LinkRegex = new(
+        @"<a\s+[^>]*href\s*=\s*[""']([^""']+)[""'][^>]*>([^<]*)</a>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static IReadOnlyList<PyPiMirrorInfo> OrderPyPiMirrors(string preferredId)
+    {
+        var list = new List<PyPiMirrorInfo>(PyPiMirrors.Count);
+        var primary = PyPiMirrors.FirstOrDefault(m => m.Id.Equals(preferredId, StringComparison.OrdinalIgnoreCase))
+            ?? PyPiMirrors[0];
+        list.Add(primary);
+        foreach (var m in PyPiMirrors)
+        {
+            if (!m.Id.Equals(primary.Id, StringComparison.OrdinalIgnoreCase)) list.Add(m);
+        }
+        return list;
+    }
+
+    private static async Task<(string Filename, List<string> MirrorUrls, string Sha256, long Size)> ResolveWindowsWheelFromMirrorsAsync(
+        HttpClient http, string package, string? pinnedVersion, IReadOnlyList<PyPiMirrorInfo> orderedMirrors, CancellationToken ct)
+    {
+        Exception? lastErr = null;
+
+        // 1. Try PEP 503 Simple API directly on the preferred mirror first (works even when pypi.org is unreachable)
+        foreach (var mirror in orderedMirrors)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                string simpleUrl = mirror.SimpleBaseUrl.TrimEnd('/') + "/" + package + "/";
+                string html = await http.GetStringAsync(simpleUrl, ct).ConfigureAwait(false);
+                var baseUri = new Uri(simpleUrl);
+
+                string pkgPrefix = package.Replace('-', '_') + "-";
+                (string Filename, string Url, string Sha256, Version Ver)? best = null;
+
+                foreach (Match m in Pep503LinkRegex.Matches(html))
+                {
+                    string rawHref = WebUtility.HtmlDecode(m.Groups[1].Value.Trim());
+                    string linkText = WebUtility.HtmlDecode(m.Groups[2].Value.Trim());
+
+                    string sha256 = "";
+                    string hrefNoHash = rawHref;
+                    int hashIdx = rawHref.IndexOf('#');
+                    if (hashIdx >= 0)
+                    {
+                        string frag = rawHref[(hashIdx + 1)..];
+                        hrefNoHash = rawHref[..hashIdx];
+                        if (frag.StartsWith("sha256=", StringComparison.OrdinalIgnoreCase))
+                            sha256 = frag["sha256=".Length..].Trim();
+                    }
+
+                    string filename = !string.IsNullOrEmpty(linkText) && linkText.EndsWith(".whl", StringComparison.OrdinalIgnoreCase)
+                        ? linkText
+                        : Path.GetFileName(hrefNoHash);
+
+                    if (!filename.EndsWith("win_amd64.whl", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!filename.StartsWith(pkgPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    string rest = filename[pkgPrefix.Length..];
+                    int dashIdx = rest.IndexOf('-');
+                    if (dashIdx <= 0) continue;
+                    string verStr = rest[..dashIdx];
+
+                    if (!string.IsNullOrEmpty(pinnedVersion))
+                    {
+                        if (!verStr.Equals(pinnedVersion, StringComparison.OrdinalIgnoreCase)) continue;
+                    }
+
+                    var ver = ParseSortableVersion(verStr);
+                    if (best == null || ver > best.Value.Ver)
+                    {
+                        string absUrl = new Uri(baseUri, hrefNoHash).ToString();
+                        best = (filename, absUrl, sha256, ver);
+                    }
+                }
+
+                if (best != null)
+                {
+                    var urls = BuildWheelMirrorUrls(best.Value.Url, orderedMirrors);
+                    return (best.Value.Filename, urls, best.Value.Sha256, 0);
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { lastErr = ex; }
+        }
+
+        // 2. Fallback to PyPI JSON API
+        try
+        {
+            var (fn, officialUrl, sha, sz) = await ResolveWindowsWheelFromPyPiAsync(http, package, pinnedVersion, ct).ConfigureAwait(false);
+            var urls = BuildWheelMirrorUrls(officialUrl, orderedMirrors);
+            return (fn, urls, sha, sz);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new IOException($"无法从任何 PyPI 镜像解析 {package}：{lastErr?.Message ?? ex.Message}", ex);
+        }
+    }
+
+    private static List<string> BuildWheelMirrorUrls(string primaryUrl, IReadOnlyList<PyPiMirrorInfo> orderedMirrors)
+    {
+        var urls = new List<string> { primaryUrl };
+        const string marker = "/packages/";
+        int idx = primaryUrl.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx >= 0)
+        {
+            string relPath = primaryUrl[(idx + marker.Length)..];
+            foreach (var m in orderedMirrors)
+            {
+                string candidate = m.PackagesBaseUrl.TrimEnd('/') + "/" + relPath;
+                if (!urls.Any(u => u.Equals(candidate, StringComparison.OrdinalIgnoreCase)))
+                {
+                    urls.Add(candidate);
+                }
+            }
+        }
+        return urls;
     }
 
     private static async Task<(string Filename, string Url, string Sha256, long Size)> ResolveWindowsWheelFromPyPiAsync(
