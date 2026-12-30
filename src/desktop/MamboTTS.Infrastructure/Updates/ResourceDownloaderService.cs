@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
@@ -8,6 +9,8 @@ using System.Text.Json;
 namespace MamboTTS.Infrastructure.Updates;
 
 public sealed record DownloadProgress(double Percent, string StatusText);
+
+public sealed record MirrorProbeResult(string Id, string Label, string Url, int LatencyMs, bool Reachable);
 
 public enum RuntimeMirrorMode
 {
@@ -26,7 +29,8 @@ public static class ResourceDownloaderService
     public const string HuggingFaceManifestUrl =
         "https://huggingface.co/tony-all/MamboTTS-Live-Models/resolve/main/resource_manifest.json";
 
-    private const int DefaultThreads = 4;
+    private const int DefaultThreadsPerFile = 4;
+    private const int MaxConcurrentPackages = 3;
     private const long MinMultiThreadBytes = 8 * 1024 * 1024; // 8 MB
 
     private static readonly (string Package, string? PinnedVersion)[] OfficialRuntimeWheels =
@@ -63,29 +67,299 @@ public static class ResourceDownloaderService
     }
 
     /// <summary>
-    /// Multi-mirror resumable download with automatic 4-thread segmented acceleration when server supports Range.
-    /// Preserves .part / .part.{i} files on cancel or transient errors so next run resumes cleanly.
+    /// Concurrently probes all model mirrors (ModelScope, HF-Mirror, Hugging Face) and returns measured latencies.
     /// </summary>
+    public static async Task<IReadOnlyList<MirrorProbeResult>> ProbeModelMirrorsAsync(CancellationToken ct = default)
+    {
+        var targets = new (string Id, string Label, string Url)[]
+        {
+            ("ms", "ModelScope", ModelScopeManifestUrl),
+            ("hfm", "HF-Mirror", HfMirrorManifestUrl),
+            ("hf", "Hugging Face", HuggingFaceManifestUrl)
+        };
+        return await ProbeAllAsync(targets, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Concurrently probes runtime mirrors (TUNA PyPI vs Official PyPI) and returns measured latencies.
+    /// </summary>
+    public static async Task<IReadOnlyList<MirrorProbeResult>> ProbeRuntimeMirrorsAsync(CancellationToken ct = default)
+    {
+        var targets = new (string Id, string Label, string Url)[]
+        {
+            ("cn", "TUNA PyPI", "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple/onnxruntime-gpu/"),
+            ("global", "PyPI Official", "https://pypi.org/simple/onnxruntime-gpu/")
+        };
+        return await ProbeAllAsync(targets, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<IReadOnlyList<MirrorProbeResult>> ProbeAllAsync(
+        (string Id, string Label, string Url)[] targets, CancellationToken ct)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("MamboTTS-Live/1.0");
+
+        var tasks = targets.Select(async t =>
+        {
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Head, t.Url);
+                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                sw.Stop();
+                bool ok = (int)resp.StatusCode >= 200 && (int)resp.StatusCode < 400;
+                if (!ok && resp.StatusCode == HttpStatusCode.MethodNotAllowed)
+                {
+                    sw.Restart();
+                    using var getReq = new HttpRequestMessage(HttpMethod.Get, t.Url);
+                    getReq.Headers.Range = new RangeHeaderValue(0, 0);
+                    using var getResp = await http.SendAsync(getReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    sw.Stop();
+                    ok = (int)getResp.StatusCode >= 200 && (int)getResp.StatusCode < 400;
+                }
+                return new MirrorProbeResult(t.Id, t.Label, t.Url, ok ? Math.Max(1, (int)sw.ElapsedMilliseconds) : int.MaxValue, ok);
+            }
+            catch
+            {
+                return new MirrorProbeResult(t.Id, t.Label, t.Url, int.MaxValue, false);
+            }
+        });
+
+        return await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Downloads ALL needed packages (shared-v4 + voice-manbo + 6 official ORT/CUDA wheels) IN PARALLEL,
+    /// with 4-thread segmented acceleration per large file, .part/.seg resumable cache, and SHA-256 verification.
+    /// </summary>
+    public static async Task DownloadAllNeededInParallelAsync(
+        string manifestUrl,
+        string voiceModelTargetDir,
+        string runtimeTargetDir,
+        bool needModel,
+        bool needRuntime,
+        RuntimeMirrorMode runtimeMirrorMode,
+        IProgress<DownloadProgress>? progress = null,
+        CancellationToken ct = default)
+    {
+        double freeGb = GetAvailableDiskSpaceGb(voiceModelTargetDir);
+        if (freeGb >= 0 && freeGb < 4.5 && (needModel || needRuntime))
+        {
+            throw new IOException($"目标磁盘可用空间不足（当前仅剩 {freeGb:F1} GB，建议至少预留 5 GB）。");
+        }
+
+        var jobs = new List<PackageDownloadJob>();
+
+        if (needModel)
+        {
+            string json = await FetchManifestJsonWithFallbackAsync(manifestUrl, progress, ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            if (root.TryGetProperty("shared_base", out var sb))
+            {
+                string sharedDir = ResolveSharedDirForVoice(voiceModelTargetDir);
+                if (!File.Exists(Path.Combine(sharedDir, "roberta.onnx")) ||
+                    !File.Exists(Path.Combine(sharedDir, "sovits_encp.onnx")) ||
+                    !File.Exists(Path.Combine(sharedDir, "hifigan.onnx")))
+                {
+                    var urls = ReorderMirrorsByPreference(ExtractMirrors(sb), manifestUrl);
+                    string sha = sb.TryGetProperty("sha256", out var s) ? (s.GetString() ?? "") : "";
+                    long sz = sb.TryGetProperty("size_bytes", out var sbSz) ? sbSz.GetInt64() : 0;
+                    jobs.Add(new PackageDownloadJob("共享基模 shared-v4", urls, sha, sharedDir, "mambotts-shared-v4.zip", sz, ExtractDllsOnly: false));
+                }
+            }
+
+            if (root.TryGetProperty("model_pack", out var mp))
+            {
+                var urls = ReorderMirrorsByPreference(ExtractMirrors(mp), manifestUrl);
+                string sha = mp.TryGetProperty("sha256", out var s) ? (s.GetString() ?? "") : "";
+                long sz = mp.TryGetProperty("size_bytes", out var mpSz) ? mpSz.GetInt64() : 0;
+                jobs.Add(new PackageDownloadJob("曼波角色包", urls, sha, voiceModelTargetDir, "mambotts-voice-manbo-v4.zip", sz, ExtractDllsOnly: false));
+            }
+
+            if (needRuntime && root.TryGetProperty("runtime", out var rt))
+            {
+                var urls = ExtractMirrors(rt);
+                if (urls.Count > 0 && !urls[0].Contains("example.com", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sha = rt.TryGetProperty("sha256", out var s) ? (s.GetString() ?? "") : "";
+                    long sz = rt.TryGetProperty("size_bytes", out var rtSz) ? rtSz.GetInt64() : 0;
+                    jobs.Add(new PackageDownloadJob("CUDA 运行库", urls, sha, runtimeTargetDir, "mambotts-runtime.zip", sz, ExtractDllsOnly: false));
+                    needRuntime = false;
+                }
+            }
+        }
+
+        if (needRuntime)
+        {
+            progress?.Report(new DownloadProgress(0, "正在并发解析官方 PyPI 运行库清单（6 个包）..."));
+            using var metaHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
+            metaHttp.DefaultRequestHeaders.UserAgent.ParseAdd("MamboTTS-Live/1.0");
+
+            var resolveTasks = OfficialRuntimeWheels.Select(async w =>
+            {
+                var (filename, officialUrl, sha256, size) = await ResolveWindowsWheelFromPyPiAsync(metaHttp, w.Package, w.PinnedVersion, ct).ConfigureAwait(false);
+                string? tunaUrl = officialUrl.StartsWith("https://files.pythonhosted.org/packages/", StringComparison.OrdinalIgnoreCase)
+                    ? "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/" + officialUrl["https://files.pythonhosted.org/packages/".Length..]
+                    : null;
+
+                var mirrors = new List<string>();
+                if (runtimeMirrorMode == RuntimeMirrorMode.ChinaTunaFirst)
+                {
+                    if (tunaUrl != null) mirrors.Add(tunaUrl);
+                    mirrors.Add(officialUrl);
+                }
+                else
+                {
+                    mirrors.Add(officialUrl);
+                    if (tunaUrl != null) mirrors.Add(tunaUrl);
+                }
+
+                return new PackageDownloadJob(w.Package, mirrors, sha256, runtimeTargetDir, filename, size, ExtractDllsOnly: true);
+            });
+
+            var rtJobs = await Task.WhenAll(resolveTasks).ConfigureAwait(false);
+            jobs.AddRange(rtJobs);
+        }
+
+        if (jobs.Count == 0)
+        {
+            progress?.Report(new DownloadProgress(100, "所有资源已就绪，无需下载。"));
+            return;
+        }
+
+        // Parallel execution with aggregated total progress + speed across all concurrent jobs
+        var jobWritten = new ConcurrentDictionary<string, long>();
+        var jobTotal = new ConcurrentDictionary<string, long>();
+        var jobState = new ConcurrentDictionary<string, string>();
+        foreach (var j in jobs)
+        {
+            jobWritten[j.Label] = 0;
+            jobTotal[j.Label] = j.EstimatedBytes;
+            jobState[j.Label] = "排队中";
+        }
+
+        int completedCount = 0;
+        long lastReportedBytes = 0;
+        var speedSw = Stopwatch.StartNew();
+        object aggLock = new();
+
+        void ReportAggregated(bool force = false)
+        {
+            if (progress == null) return;
+            if (!force && !Monitor.TryEnter(aggLock)) return;
+            if (force) Monitor.Enter(aggLock);
+            try
+            {
+                if (!force && speedSw.ElapsedMilliseconds < 250) return;
+                long sumWritten = jobWritten.Values.Sum();
+                long sumTotal = jobTotal.Values.Sum();
+                double dt = Math.Max(0.05, speedSw.Elapsed.TotalSeconds);
+                double speedMb = Math.Max(0, (sumWritten - lastReportedBytes) / 1048576.0 / dt);
+                lastReportedBytes = sumWritten;
+                speedSw.Restart();
+
+                double pct = sumTotal > 0 ? Math.Clamp(sumWritten * 100.0 / sumTotal, 0, 100) : (completedCount * 100.0 / jobs.Count);
+                var activeLabels = jobState.Where(kv => kv.Value == "下载中" || kv.Value == "校验/解压中").Select(kv => kv.Key).Take(3);
+                string activeSummary = string.Join("、", activeLabels);
+                string spd = speedMb > 0.05 ? $" · {speedMb:F1} MB/s" : "";
+                string totalStr = sumTotal > 0
+                    ? $"{sumWritten / 1048576.0:F1} / {sumTotal / 1048576.0:F1} MB ({pct:F0}%)"
+                    : $"{sumWritten / 1048576.0:F1} MB";
+
+                progress.Report(new DownloadProgress(
+                    pct,
+                    $"并行下载 ({completedCount}/{jobs.Count} 完成) · {totalStr}{spd}" +
+                    (string.IsNullOrEmpty(activeSummary) ? "" : $"\n进行中：{activeSummary}")));
+            }
+            finally { Monitor.Exit(aggLock); }
+        }
+
+        using var sem = new SemaphoreSlim(MaxConcurrentPackages);
+        var runTasks = jobs.Select(async job =>
+        {
+            await sem.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                jobState[job.Label] = "下载中";
+                ReportAggregated(force: true);
+
+                Directory.CreateDirectory(job.TargetDir);
+                string partPath = Path.Combine(job.TargetDir, job.CacheFileName + ".part");
+
+                await DownloadFileWithResumeAsync(
+                    job.MirrorUrls,
+                    partPath,
+                    job.ExpectedSha256,
+                    job.Label,
+                    onBytesUpdated: (w, t) =>
+                    {
+                        jobWritten[job.Label] = w;
+                        if (t > 0) jobTotal[job.Label] = t;
+                        ReportAggregated(force: false);
+                    },
+                    ct: ct,
+                    threads: DefaultThreadsPerFile).ConfigureAwait(false);
+
+                jobState[job.Label] = "校验/解压中";
+                ReportAggregated(force: true);
+
+                if (job.ExtractDllsOnly)
+                {
+                    await Task.Run(() => ExtractDllsFromWheel(partPath, job.TargetDir), ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await Task.Run(() => ZipFile.ExtractToDirectory(partPath, job.TargetDir, overwriteFiles: true), ct).ConfigureAwait(false);
+                }
+
+                try { File.Delete(partPath); } catch { }
+                jobState[job.Label] = "已完成";
+                Interlocked.Increment(ref completedCount);
+                ReportAggregated(force: true);
+            }
+            finally
+            {
+                sem.Release();
+            }
+        });
+
+        await Task.WhenAll(runTasks).ConfigureAwait(false);
+        progress?.Report(new DownloadProgress(100, $"全部 {jobs.Count} 个资源包已并行下载、SHA-256 校验并解压完成！"));
+    }
+
+    // Backward-compatible overload
+    public static Task DownloadFromManifestAsync(
+        string manifestUrl,
+        string voiceModelTargetDir,
+        string runtimeTargetDir,
+        bool needModel,
+        bool needRuntime,
+        IProgress<DownloadProgress>? progress = null,
+        CancellationToken ct = default,
+        RuntimeMirrorMode runtimeMirrorMode = RuntimeMirrorMode.ChinaTunaFirst) =>
+        DownloadAllNeededInParallelAsync(manifestUrl, voiceModelTargetDir, runtimeTargetDir, needModel, needRuntime, runtimeMirrorMode, progress, ct);
+
     public static async Task DownloadFileWithResumeAsync(
         IReadOnlyList<string> mirrorUrls,
         string partPath,
         string? expectedSha256,
         string label,
-        IProgress<DownloadProgress>? progress = null,
+        Action<long, long>? onBytesUpdated = null,
         CancellationToken ct = default,
-        int threads = DefaultThreads)
+        int threads = DefaultThreadsPerFile)
     {
         if (mirrorUrls.Count == 0) throw new ArgumentException("At least one download URL is required.", nameof(mirrorUrls));
         Directory.CreateDirectory(Path.GetDirectoryName(partPath)!);
 
-        // If merged .part already exists and matches expected SHA-256, skip network completely!
         if (!string.IsNullOrWhiteSpace(expectedSha256) && File.Exists(partPath))
         {
-            progress?.Report(new DownloadProgress(100, $"[{label}] 检测到已有缓存，正在校验 SHA-256..."));
             string existingSha = await ComputeSha256Async(partPath, ct).ConfigureAwait(false);
             if (existingSha.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
             {
-                progress?.Report(new DownloadProgress(100, $"[{label}] 缓存校验通过，跳过下载"));
+                long sz = new FileInfo(partPath).Length;
+                onBytesUpdated?.Invoke(sz, sz);
                 return;
             }
         }
@@ -103,49 +377,37 @@ public static class ResourceDownloaderService
         {
             ct.ThrowIfCancellationRequested();
             string url = mirrorUrls[idx];
-            string host = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : url;
             try
             {
-                progress?.Report(new DownloadProgress(0, $"[{label}] 正在探测 {host}（线路 {idx + 1}/{mirrorUrls.Count}）..."));
                 var (supportsRange, totalBytes) = await ProbeRangeSupportAsync(http, url, ct).ConfigureAwait(false);
-
                 if (threads > 1 && supportsRange && totalBytes >= MinMultiThreadBytes)
                 {
-                    await DownloadSegmentedAsync(http, url, host, partPath, totalBytes, threads, label, progress, ct).ConfigureAwait(false);
+                    await DownloadSegmentedAsync(http, url, partPath, totalBytes, threads, onBytesUpdated, ct).ConfigureAwait(false);
                 }
                 else
                 {
-                    await DownloadSingleStreamAsync(http, url, host, partPath, expectedSha256, label, progress, ct).ConfigureAwait(false);
+                    await DownloadSingleStreamAsync(http, url, partPath, expectedSha256, onBytesUpdated, ct).ConfigureAwait(false);
                 }
 
                 if (!string.IsNullOrWhiteSpace(expectedSha256))
                 {
-                    progress?.Report(new DownloadProgress(100, $"[{label}] 正在校验 SHA-256..."));
                     string actual = await ComputeSha256Async(partPath, ct).ConfigureAwait(false);
                     if (!actual.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
                     {
                         try { File.Delete(partPath); } catch { }
-                        throw new InvalidDataException($"[{label}] SHA-256 校验失败：期望 {expectedSha256}，实际 {actual}");
+                        throw new InvalidDataException($"[{label}] SHA-256 校验失败");
                     }
                 }
                 return;
             }
-            catch (OperationCanceledException)
-            {
-                throw; // preserve .part / .part.{i} for future resume
-            }
-            catch (Exception ex)
-            {
-                lastErr = ex;
-                progress?.Report(new DownloadProgress(0, $"[{label}] {host} 失败（{ex.Message}），尝试切换备用源..."));
-            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { lastErr = ex; }
         }
 
-        throw new IOException($"[{label}] 所有下载镜像均失败：{lastErr?.Message}", lastErr);
+        throw new IOException($"[{label}] 所有镜像下载均失败：{lastErr?.Message}", lastErr);
     }
 
-    private static async Task<(bool SupportsRange, long TotalBytes)> ProbeRangeSupportAsync(
-        HttpClient http, string url, CancellationToken ct)
+    private static async Task<(bool SupportsRange, long TotalBytes)> ProbeRangeSupportAsync(HttpClient http, string url, CancellationToken ct)
     {
         try
         {
@@ -153,30 +415,17 @@ public static class ResourceDownloaderService
             req.Headers.Range = new RangeHeaderValue(0, 0);
             using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (resp.StatusCode == HttpStatusCode.PartialContent && resp.Content.Headers.ContentRange?.Length is long total && total > 0)
-            {
                 return (true, total);
-            }
             if (resp.IsSuccessStatusCode && resp.Content.Headers.ContentLength is long cl && cl > 0)
-            {
-                bool acceptRanges = resp.Headers.AcceptRanges.Any(r => r.Equals("bytes", StringComparison.OrdinalIgnoreCase));
-                return (acceptRanges, cl);
-            }
+                return (resp.Headers.AcceptRanges.Any(r => r.Equals("bytes", StringComparison.OrdinalIgnoreCase)), cl);
         }
         catch (OperationCanceledException) { throw; }
-        catch { /* fallback to single stream */ }
+        catch { }
         return (false, -1);
     }
 
     private static async Task DownloadSegmentedAsync(
-        HttpClient http,
-        string url,
-        string host,
-        string partPath,
-        long totalBytes,
-        int threads,
-        string label,
-        IProgress<DownloadProgress>? progress,
-        CancellationToken ct)
+        HttpClient http, string url, string partPath, long totalBytes, int threads, Action<long, long>? onBytesUpdated, CancellationToken ct)
     {
         long chunkSize = (totalBytes + threads - 1) / threads;
         var segPaths = new string[threads];
@@ -191,40 +440,13 @@ public static class ResourceDownloaderService
                 long segStart = i * chunkSize;
                 long segEnd = Math.Min(totalBytes - 1, segStart + chunkSize - 1);
                 long segExpected = Math.Max(0, segEnd - segStart + 1);
-                if (existing > segExpected)
-                {
-                    File.Delete(segPaths[i]);
-                    existing = 0;
-                }
+                if (existing > segExpected) { File.Delete(segPaths[i]); existing = 0; }
                 segDone[i] = existing;
             }
         }
 
         long totalWritten = segDone.Sum();
-        long bytesSinceTick = 0;
-        var speedSw = Stopwatch.StartNew();
-        object progressLock = new();
-
-        void AddBytes(int delta)
-        {
-            long curTotal = Interlocked.Add(ref totalWritten, delta);
-            Interlocked.Add(ref bytesSinceTick, delta);
-            if (progress == null) return;
-            if (Monitor.TryEnter(progressLock))
-            {
-                try
-                {
-                    if (speedSw.ElapsedMilliseconds >= 250)
-                    {
-                        long periodBytes = Interlocked.Exchange(ref bytesSinceTick, 0);
-                        double speedMb = (periodBytes / 1048576.0) / Math.Max(0.05, speedSw.Elapsed.TotalSeconds);
-                        speedSw.Restart();
-                        ReportProgress(progress, label, host, curTotal, totalBytes, speedMb, threads);
-                    }
-                }
-                finally { Monitor.Exit(progressLock); }
-            }
-        }
+        onBytesUpdated?.Invoke(totalWritten, totalBytes);
 
         var tasks = new Task[threads];
         for (int i = 0; i < threads; i++)
@@ -232,11 +454,7 @@ public static class ResourceDownloaderService
             int segIndex = i;
             long segStart = segIndex * chunkSize;
             long segEnd = Math.Min(totalBytes - 1, segStart + chunkSize - 1);
-            if (segStart > segEnd)
-            {
-                tasks[segIndex] = Task.CompletedTask;
-                continue;
-            }
+            if (segStart > segEnd) { tasks[segIndex] = Task.CompletedTask; continue; }
 
             tasks[segIndex] = Task.Run(async () =>
             {
@@ -249,9 +467,7 @@ public static class ResourceDownloaderService
                 req.Headers.Range = new RangeHeaderValue(segStart + offset, segEnd);
                 using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 if (resp.StatusCode != HttpStatusCode.PartialContent)
-                {
-                    throw new HttpRequestException($"分片 {segIndex + 1} 未返回 206 Partial Content（实际 {(int)resp.StatusCode}）");
-                }
+                    throw new HttpRequestException($"Segment {segIndex} expected 206, got {(int)resp.StatusCode}");
 
                 await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                 await using var dst = new FileStream(segPath, offset > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
@@ -260,16 +476,15 @@ public static class ResourceDownloaderService
                 while ((n = await src.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
                 {
                     await dst.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
-                    AddBytes(n);
+                    long cur = Interlocked.Add(ref totalWritten, n);
+                    onBytesUpdated?.Invoke(cur, totalBytes);
                 }
             }, ct);
         }
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
-        ReportProgress(progress, label, host, totalBytes, totalBytes, 0, threads);
+        onBytesUpdated?.Invoke(totalBytes, totalBytes);
 
-        // Merge segments cleanly into partPath
-        progress?.Report(new DownloadProgress(100, $"[{label}] 正在合并 {threads} 个并发分片..."));
         await using (var finalStream = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 131072, useAsync: true))
         {
             var buf = new byte[131072];
@@ -279,9 +494,7 @@ public static class ResourceDownloaderService
                 await using var segStream = new FileStream(segPaths[i], FileMode.Open, FileAccess.Read, FileShare.Read, 131072, useAsync: true);
                 int n;
                 while ((n = await segStream.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
-                {
                     await finalStream.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
-                }
             }
         }
         for (int i = 0; i < threads; i++)
@@ -291,14 +504,7 @@ public static class ResourceDownloaderService
     }
 
     private static async Task DownloadSingleStreamAsync(
-        HttpClient http,
-        string url,
-        string host,
-        string partPath,
-        string? expectedSha256,
-        string label,
-        IProgress<DownloadProgress>? progress,
-        CancellationToken ct)
+        HttpClient http, string url, string partPath, string? expectedSha256, Action<long, long>? onBytesUpdated, CancellationToken ct)
     {
         for (int attempt = 0; attempt < 2; attempt++)
         {
@@ -328,183 +534,18 @@ public static class ResourceDownloaderService
             await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             await using var dst = new FileStream(partPath, append ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
             var buf = new byte[81920];
-            var sw = Stopwatch.StartNew();
-            long bytesSinceTick = 0;
-            double speedMb = 0;
             int n;
             while ((n = await src.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
             {
                 await dst.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
                 written += n;
-                bytesSinceTick += n;
-                if (sw.ElapsedMilliseconds >= 250)
-                {
-                    speedMb = (bytesSinceTick / 1048576.0) / Math.Max(0.05, sw.Elapsed.TotalSeconds);
-                    bytesSinceTick = 0;
-                    sw.Restart();
-                    ReportProgress(progress, label, host, written, total, speedMb, 1);
-                }
+                onBytesUpdated?.Invoke(written, total);
             }
-            ReportProgress(progress, label, host, written, total, speedMb, 1);
             return;
         }
     }
 
-    private static void ReportProgress(
-        IProgress<DownloadProgress>? progress, string label, string host, long written, long total, double speedMb, int threads)
-    {
-        if (progress == null) return;
-        string spd = speedMb > 0.01 ? $" · {speedMb:F1} MB/s" : "";
-        string th = threads > 1 ? $" · {threads} 线程" : "";
-        if (total > 0)
-        {
-            double pct = Math.Clamp(written * 100.0 / total, 0, 100);
-            progress.Report(new DownloadProgress(pct, $"[{label}] {written / 1048576.0:F1} / {total / 1048576.0:F1} MB ({pct:F0}%){spd}{th} · {host}"));
-        }
-        else
-        {
-            progress.Report(new DownloadProgress(0, $"[{label}] 已下载 {written / 1048576.0:F1} MB{spd}{th} · {host}"));
-        }
-    }
-
-    public static async Task DownloadAndExtractZipAsync(
-        IReadOnlyList<string> mirrorUrls,
-        string? expectedSha256,
-        string targetDir,
-        string label,
-        string cacheFileName,
-        IProgress<DownloadProgress>? progress = null,
-        CancellationToken ct = default)
-    {
-        Directory.CreateDirectory(targetDir);
-        string partPath = Path.Combine(targetDir, cacheFileName + ".part");
-        await DownloadFileWithResumeAsync(mirrorUrls, partPath, expectedSha256, label, progress, ct).ConfigureAwait(false);
-
-        progress?.Report(new DownloadProgress(100, $"[{label}] 正在解压到 {targetDir} ..."));
-        await Task.Run(() => ZipFile.ExtractToDirectory(partPath, targetDir, overwriteFiles: true), ct).ConfigureAwait(false);
-        try { File.Delete(partPath); } catch { }
-        progress?.Report(new DownloadProgress(100, $"[{label}] 下载与解压完成"));
-    }
-
-    public static async Task DownloadAndExtractZipAsync(
-        string zipUrl,
-        string? expectedSha256,
-        string targetDir,
-        IProgress<DownloadProgress>? progress = null,
-        CancellationToken ct = default)
-    {
-        await DownloadAndExtractZipAsync(new[] { zipUrl }, expectedSha256, targetDir, "资源包", "package.zip", progress, ct).ConfigureAwait(false);
-    }
-
-    public static async Task DownloadFromManifestAsync(
-        string manifestUrl,
-        string voiceModelTargetDir,
-        string runtimeTargetDir,
-        bool needModel,
-        bool needRuntime,
-        IProgress<DownloadProgress>? progress = null,
-        CancellationToken ct = default,
-        RuntimeMirrorMode runtimeMirrorMode = RuntimeMirrorMode.ChinaTunaFirst)
-    {
-        double freeGb = GetAvailableDiskSpaceGb(voiceModelTargetDir);
-        if (freeGb >= 0 && freeGb < 4.5 && (needModel || needRuntime))
-        {
-            throw new IOException($"目标磁盘可用空间不足（当前仅剩 {freeGb:F1} GB，建议至少预留 5 GB）。");
-        }
-
-        if (needModel)
-        {
-            string json = await FetchManifestJsonWithFallbackAsync(manifestUrl, progress, ct).ConfigureAwait(false);
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-
-            if (root.TryGetProperty("shared_base", out var sb))
-            {
-                string sharedDir = ResolveSharedDirForVoice(voiceModelTargetDir);
-                var urls = ExtractMirrors(sb);
-                string sha = sb.TryGetProperty("sha256", out var s) ? (s.GetString() ?? "") : "";
-                if (!File.Exists(Path.Combine(sharedDir, "roberta.onnx")) ||
-                    !File.Exists(Path.Combine(sharedDir, "sovits_encp.onnx")) ||
-                    !File.Exists(Path.Combine(sharedDir, "hifigan.onnx")))
-                {
-                    await DownloadAndExtractZipAsync(urls, sha, sharedDir, "共享基模 shared-v4", "mambotts-shared-v4.zip", progress, ct).ConfigureAwait(false);
-                }
-            }
-
-            if (root.TryGetProperty("model_pack", out var mp))
-            {
-                var urls = ExtractMirrors(mp);
-                string sha = mp.TryGetProperty("sha256", out var s) ? (s.GetString() ?? "") : "";
-                await DownloadAndExtractZipAsync(urls, sha, voiceModelTargetDir, "曼波角色包", "mambotts-voice-manbo-v4.zip", progress, ct).ConfigureAwait(false);
-            }
-
-            if (needRuntime && root.TryGetProperty("runtime", out var rt))
-            {
-                var urls = ExtractMirrors(rt);
-                if (urls.Count > 0 && !urls[0].Contains("example.com", StringComparison.OrdinalIgnoreCase))
-                {
-                    string sha = rt.TryGetProperty("sha256", out var s) ? (s.GetString() ?? "") : "";
-                    await DownloadAndExtractZipAsync(urls, sha, runtimeTargetDir, "CUDA 运行库", "mambotts-runtime.zip", progress, ct).ConfigureAwait(false);
-                    needRuntime = false;
-                }
-            }
-        }
-
-        if (needRuntime)
-        {
-            await DownloadOfficialRuntimeFromPyPiAsync(runtimeTargetDir, runtimeMirrorMode, progress, ct).ConfigureAwait(false);
-        }
-
-        progress?.Report(new DownloadProgress(100, "全部缺失资源已下载并校验完成！"));
-    }
-
-    /// <summary>
-    /// Downloads official ORT 1.19.2 GPU + NVIDIA CUDA 12 / cuDNN 9 Windows wheels with selectable CN (TUNA) or Global (PyPI) mirror priority.
-    /// </summary>
-    public static async Task DownloadOfficialRuntimeFromPyPiAsync(
-        string runtimeTargetDir,
-        RuntimeMirrorMode mirrorMode = RuntimeMirrorMode.ChinaTunaFirst,
-        IProgress<DownloadProgress>? progress = null,
-        CancellationToken ct = default)
-    {
-        Directory.CreateDirectory(runtimeTargetDir);
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("MamboTTS-Live/1.0");
-
-        for (int i = 0; i < OfficialRuntimeWheels.Length; i++)
-        {
-            ct.ThrowIfCancellationRequested();
-            var (pkg, pinned) = OfficialRuntimeWheels[i];
-            string label = $"运行库 {i + 1}/{OfficialRuntimeWheels.Length} · {pkg}";
-            progress?.Report(new DownloadProgress(0, $"[{label}] 正在查询官方 PyPI 元数据..."));
-
-            var (filename, officialUrl, sha256) = await ResolveWindowsWheelFromPyPiAsync(http, pkg, pinned, ct).ConfigureAwait(false);
-            string? tunaUrl = officialUrl.StartsWith("https://files.pythonhosted.org/packages/", StringComparison.OrdinalIgnoreCase)
-                ? "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/" + officialUrl["https://files.pythonhosted.org/packages/".Length..]
-                : null;
-
-            var mirrors = new List<string>();
-            if (mirrorMode == RuntimeMirrorMode.ChinaTunaFirst)
-            {
-                if (tunaUrl != null) mirrors.Add(tunaUrl);
-                mirrors.Add(officialUrl);
-            }
-            else
-            {
-                mirrors.Add(officialUrl);
-                if (tunaUrl != null) mirrors.Add(tunaUrl);
-            }
-
-            string partPath = Path.Combine(runtimeTargetDir, filename + ".part");
-            await DownloadFileWithResumeAsync(mirrors, partPath, sha256, label, progress, ct).ConfigureAwait(false);
-
-            progress?.Report(new DownloadProgress(100, $"[{label}] 正在提取 DLL..."));
-            await Task.Run(() => ExtractDllsFromWheel(partPath, runtimeTargetDir), ct).ConfigureAwait(false);
-            try { File.Delete(partPath); } catch { }
-        }
-    }
-
-    private static async Task<(string Filename, string Url, string Sha256)> ResolveWindowsWheelFromPyPiAsync(
+    private static async Task<(string Filename, string Url, string Sha256, long Size)> ResolveWindowsWheelFromPyPiAsync(
         HttpClient http, string package, string? pinnedVersion, CancellationToken ct)
     {
         string metaUrl = string.IsNullOrEmpty(pinnedVersion)
@@ -532,7 +573,7 @@ public static class ResourceDownloaderService
         throw new InvalidOperationException($"未在 PyPI 找到 {package} 的 win_amd64 wheel 包。");
     }
 
-    private static bool TryPickWinWheel(JsonElement array, out (string Filename, string Url, string Sha256) result)
+    private static bool TryPickWinWheel(JsonElement array, out (string Filename, string Url, string Sha256, long Size) result)
     {
         result = default;
         if (array.ValueKind != JsonValueKind.Array) return false;
@@ -542,9 +583,10 @@ public static class ResourceDownloaderService
             if (!fn.EndsWith("win_amd64.whl", StringComparison.OrdinalIgnoreCase)) continue;
             string url = item.TryGetProperty("url", out var u) ? (u.GetString() ?? "") : "";
             string sha = item.TryGetProperty("digests", out var d) && d.TryGetProperty("sha256", out var s) ? (s.GetString() ?? "") : "";
+            long sz = item.TryGetProperty("size", out var szEl) ? szEl.GetInt64() : 0;
             if (!string.IsNullOrEmpty(url))
             {
-                result = (fn, url, sha);
+                result = (fn, url, sha, sz);
                 return true;
             }
         }
@@ -591,10 +633,7 @@ public static class ResourceDownloaderService
                 progress?.Report(new DownloadProgress(0, $"正在读取资源清单：{url}"));
                 return await http.GetStringAsync(url, ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                last = ex;
-            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { last = ex; }
         }
         throw new IOException($"无法读取资源清单 JSON：{last?.Message}", last);
     }
@@ -619,14 +658,29 @@ public static class ResourceDownloaderService
         return list;
     }
 
+    private static List<string> ReorderMirrorsByPreference(List<string> mirrors, string selectedManifestUrl)
+    {
+        if (!Uri.TryCreate(selectedManifestUrl, UriKind.Absolute, out var selUri)) return mirrors;
+        var host = selUri.Host;
+        var ordered = mirrors.OrderBy(u => Uri.TryCreate(u, UriKind.Absolute, out var mu) && mu.Host.Equals(host, StringComparison.OrdinalIgnoreCase) ? 0 : 1).ToList();
+        return ordered;
+    }
+
     public static string ResolveSharedDirForVoice(string voiceDir)
     {
         var full = Path.GetFullPath(voiceDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         var parent = Directory.GetParent(full);
         if (parent != null && parent.Name.Equals("voices", StringComparison.OrdinalIgnoreCase) && parent.Parent != null)
-        {
             return Path.Combine(parent.Parent.FullName, "shared-v4");
-        }
         return Path.Combine(parent?.FullName ?? full, "shared-v4");
     }
+
+    private sealed record PackageDownloadJob(
+        string Label,
+        IReadOnlyList<string> MirrorUrls,
+        string ExpectedSha256,
+        string TargetDir,
+        string CacheFileName,
+        long EstimatedBytes,
+        bool ExtractDllsOnly);
 }

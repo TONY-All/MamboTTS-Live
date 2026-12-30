@@ -528,7 +528,7 @@
       </Border>
     </Grid>
 
-    <!-- ==================== Standalone First-Run Setup Page ==================== -->
+    <!-- ==================== Standalone 2-Step First-Run Setup Wizard ==================== -->
     <ScrollViewer x:Name="PageSetup"
                   Grid.Row="1"
                   Visibility="Collapsed"
@@ -539,138 +539,182 @@
       <Grid Padding="48,28,48,36" HorizontalAlignment="Stretch">
         <StackPanel Spacing="18" HorizontalAlignment="Stretch">
 
-          <!-- Header -->
-          <StackPanel Spacing="6">
-            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <Ellipse Width="8" Height="8" Fill="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center" />
-              <TextBlock Text="MamboTTS Live · 首次环境配置" FontSize="13" Opacity="0.78" VerticalAlignment="Center" />
-              <Border CornerRadius="4" Padding="6,2" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
-                <TextBlock Text="v1.0.0" FontSize="11" Opacity="0.75" />
-              </Border>
-            </StackPanel>
-            <TextBlock Text="准备本地语音合成引擎" FontSize="26" FontWeight="SemiBold" />
-            <TextBlock Text="请指定本机曼波 v4 ONNX 模型包与 CUDA / ONNX Runtime 运行库目录；若尚未准备文件，也可填写在线资源清单链接自动下载校验。"
-                       FontSize="13" Opacity="0.78" TextWrapping="Wrap" />
-          </StackPanel>
-
-          <!-- Card 1: Local Directories -->
-          <Border CornerRadius="8" Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
-            <StackPanel Spacing="14">
-              <TextBlock Text="1 · 指定本机资源目录" FontSize="15" FontWeight="SemiBold" />
-
-              <!-- Model Pack Dir -->
-              <StackPanel Spacing="6">
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                  </Grid.ColumnDefinitions>
-                  <TextBlock Grid.Column="0" Text="模型包目录（ONNX 模型）" FontSize="13" FontWeight="SemiBold" />
-                  <TextBlock x:Name="SetupModelStatusText" Grid.Column="1" Text="检测中..." FontSize="12" Opacity="0.8" />
-                </Grid>
-                <Grid ColumnSpacing="8">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                  </Grid.ColumnDefinitions>
-                  <TextBox x:Name="SetupModelDirBox" Grid.Column="0" PlaceholderText="包含 manifest.json 与模型文件的目录" />
-                  <Button Grid.Column="1" Content="浏览..." Click="BrowseModelDirBtn_Click" />
-                </Grid>
-                <TextBlock Text="需包含 manifest.json 与 6 个导出后的 ONNX 模型（roberta / gpt_prefill / gpt_decode / sovits_encp / cfm_step / hifigan.onnx）。"
-                           FontSize="12" Opacity="0.65" TextWrapping="Wrap" />
-              </StackPanel>
-
-              <!-- Runtime Dir -->
-              <StackPanel Spacing="6">
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                  </Grid.ColumnDefinitions>
-                  <TextBlock Grid.Column="0" Text="CUDA / ORT 运行库目录" FontSize="13" FontWeight="SemiBold" />
-                  <TextBlock x:Name="SetupRuntimeStatusText" Grid.Column="1" Text="检测中..." FontSize="12" Opacity="0.8" />
-                </Grid>
-                <Grid ColumnSpacing="8">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                  </Grid.ColumnDefinitions>
-                  <TextBox x:Name="SetupRuntimeDirBox" Grid.Column="0" PlaceholderText="包含 onnxruntime.dll 与 CUDA 12 / cuDNN DLL 的目录" />
-                  <Button Grid.Column="1" Content="浏览..." Click="BrowseRuntimeDirBtn_Click" />
-                </Grid>
-                <TextBlock Text="需包含 onnxruntime.dll 与 CUDA 12 / cuDNN DLL（可直接复用原 MamboTTS 的 onnxruntime\capi 目录）。"
-                           FontSize="12" Opacity="0.65" TextWrapping="Wrap" />
-              </StackPanel>
-            </StackPanel>
-          </Border>
-
-          <!-- Card 2: Online Manifest Download (Built-in ModelScope / HF-Mirror / HF + Auto PyPI CUDA Runtime) -->
-          <Border CornerRadius="8" Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
-            <StackPanel Spacing="12">
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                  <TextBlock Text="2 · 一键在线下载" FontSize="15" FontWeight="SemiBold" />
-                  <TextBlock Text="4 线程并发 · 断点续传 · 自动回退 · SHA-256 校验" FontSize="12" Opacity="0.68" VerticalAlignment="Center" />
-                </StackPanel>
-                <TextBlock x:Name="SetupDiskInfoText" Grid.Column="1" Text="" FontSize="12" Opacity="0.72" VerticalAlignment="Center" />
-              </Grid>
-
-              <!-- Model Mirror Row -->
-              <Grid ColumnSpacing="8">
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="84" />
-                  <ColumnDefinition Width="220" />
-                  <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Grid.Column="0" Text="模型下载源" FontSize="13" VerticalAlignment="Center" Opacity="0.86" />
-                <ComboBox x:Name="SetupMirrorCombo" Grid.Column="1" SelectedIndex="0" SelectionChanged="SetupMirrorCombo_SelectionChanged" HorizontalAlignment="Stretch">
-                  <ComboBoxItem Content="ModelScope 国内（推荐）" Tag="ms" />
-                  <ComboBoxItem Content="HF-Mirror 国内镜像" Tag="hfm" />
-                  <ComboBoxItem Content="Hugging Face 官方" Tag="hf" />
-                  <ComboBoxItem Content="自定义清单 URL" Tag="custom" />
-                </ComboBox>
-                <TextBox x:Name="SetupManifestUrlBox" Grid.Column="2" PlaceholderText="resource_manifest.json 链接" />
-              </Grid>
-
-              <!-- Runtime Mirror Row + Action Buttons -->
-              <Grid ColumnSpacing="8">
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="84" />
-                  <ColumnDefinition Width="220" />
-                  <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="Auto" />
-                  <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Grid.Column="0" Text="运行库源" FontSize="13" VerticalAlignment="Center" Opacity="0.86" />
-                <ComboBox x:Name="SetupRuntimeMirrorCombo" Grid.Column="1" SelectedIndex="0" HorizontalAlignment="Stretch">
-                  <ComboBoxItem Content="国内 · 清华 PyPI（推荐）" Tag="cn" />
-                  <ComboBoxItem Content="国外 · PyPI 官方直连" Tag="global" />
-                </ComboBox>
-                <TextBlock Grid.Column="2" Text="自动拉取 ORT 1.19.2 GPU + CUDA 12 / cuDNN 9 DLL" FontSize="12" Opacity="0.65" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                <Button x:Name="SetupDownloadBtn" Grid.Column="3" Content="下载缺失资源" Click="SetupDownloadBtn_Click" />
-                <Button x:Name="SetupCancelDownloadBtn" Grid.Column="4" Content="取消" Visibility="Collapsed" Click="SetupCancelDownloadBtn_Click" />
-              </Grid>
-
-              <ProgressBar x:Name="SetupDownloadProgress" Minimum="0" Maximum="100" Value="0" Visibility="Collapsed" />
-              <TextBlock x:Name="SetupDownloadStatus" FontSize="12" Visibility="Collapsed" TextWrapping="Wrap" />
-            </StackPanel>
-          </Border>
-
-          <!-- Bottom Action Bar -->
-          <Grid Padding="4,6,4,0" ColumnSpacing="12">
+          <!-- Header + Step Indicator -->
+          <Grid>
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*" />
               <ColumnDefinition Width="Auto" />
-              <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <TextBlock x:Name="SetupMissingText" Grid.Column="0" Text="正在检查资源..." FontSize="13" Opacity="0.82" VerticalAlignment="Center" TextWrapping="Wrap" />
-            <Button x:Name="SetupBackBtn" Grid.Column="1" Content="返回主界面" Visibility="Collapsed" Click="SetupBackBtn_Click" />
-            <Button x:Name="SetupSaveBtn" Grid.Column="2" Content="保存并重新检测" Style="{ThemeResource AccentButtonStyle}" Click="SetupSaveVerifyBtn_Click" />
+            <StackPanel Grid.Column="0" Spacing="6">
+              <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Ellipse Width="8" Height="8" Fill="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center" />
+                <TextBlock Text="MamboTTS Live · 首次环境配置" FontSize="13" Opacity="0.78" VerticalAlignment="Center" />
+                <Border CornerRadius="4" Padding="6,2" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                  <TextBlock Text="v1.0.0" FontSize="11" Opacity="0.75" />
+                </Border>
+              </StackPanel>
+              <TextBlock x:Name="SetupPageHeading" Text="1 · 选择资源目录" FontSize="26" FontWeight="SemiBold" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <Border x:Name="SetupStep1Pill" CornerRadius="14" Padding="12,5" Background="{ThemeResource AccentFillColorDefaultBrush}">
+                <TextBlock x:Name="SetupStep1PillText" Text="1. 选择资源目录" FontSize="12" FontWeight="SemiBold" />
+              </Border>
+              <TextBlock Text="→" FontSize="13" Opacity="0.5" VerticalAlignment="Center" />
+              <Border x:Name="SetupStep2Pill" CornerRadius="14" Padding="12,5" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <TextBlock x:Name="SetupStep2PillText" Text="2. 在线并行下载" FontSize="12" Opacity="0.72" />
+              </Border>
+            </StackPanel>
           </Grid>
+
+          <!-- ==================== STEP 1: Select Unified Resource Directory ==================== -->
+          <StackPanel x:Name="SetupStep1Panel" Spacing="16" Visibility="Visible">
+            <TextBlock Text="请选择一个统一的资源目录，模型包（models\）与 CUDA / ONNX Runtime 运行库（runtime\）都将自动存放在该目录下。"
+                       FontSize="13" Opacity="0.78" TextWrapping="Wrap" />
+
+            <Border CornerRadius="8" Padding="20" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+              <StackPanel Spacing="14">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock Grid.Column="0" Text="资源根目录" FontSize="15" FontWeight="SemiBold" />
+                  <TextBlock x:Name="SetupDiskInfoText" Grid.Column="1" Text="" FontSize="12" Opacity="0.75" VerticalAlignment="Center" />
+                </Grid>
+
+                <Grid ColumnSpacing="8">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <TextBox x:Name="SetupResourceRootBox" Grid.Column="0" PlaceholderText="选择存放 models 与 runtime 的根目录（建议预留 ≥ 6 GB 空间）" TextChanged="SetupResourceRootBox_TextChanged" />
+                  <Button Grid.Column="1" Content="浏览..." Click="BrowseResourceRootBtn_Click" />
+                </Grid>
+
+                <!-- Subdirectory preview + colored live status -->
+                <Border CornerRadius="6" Padding="14,12" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                  <StackPanel Spacing="10">
+                    <Grid ColumnSpacing="10">
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="96" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                      </Grid.ColumnDefinitions>
+                      <TextBlock Grid.Column="0" Text="模型目录" FontSize="13" Opacity="0.78" VerticalAlignment="Center" />
+                      <TextBlock x:Name="SetupDerivedModelPathText" Grid.Column="1" FontSize="12" Opacity="0.72" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                      <TextBlock x:Name="SetupModelStatusText" Grid.Column="2" Text="检测中..." FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </Grid>
+                    <Grid ColumnSpacing="10">
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="96" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                      </Grid.ColumnDefinitions>
+                      <TextBlock Grid.Column="0" Text="运行库目录" FontSize="13" Opacity="0.78" VerticalAlignment="Center" />
+                      <TextBlock x:Name="SetupDerivedRuntimePathText" Grid.Column="1" FontSize="12" Opacity="0.72" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                      <TextBlock x:Name="SetupRuntimeStatusText" Grid.Column="2" Text="检测中..." FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </Grid>
+                  </StackPanel>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- Step 1 Bottom Action Bar -->
+            <Grid Padding="4,6,4,0" ColumnSpacing="10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <TextBlock x:Name="SetupMissingText" Grid.Column="0" Text="正在检查资源..." FontSize="13" VerticalAlignment="Center" TextWrapping="Wrap" />
+              <Button x:Name="SetupBackBtn" Grid.Column="1" Content="返回主界面" Visibility="Collapsed" Click="SetupBackBtn_Click" />
+              <Button x:Name="SetupStep1SaveBtn" Grid.Column="2" Content="保存并进入主界面" Visibility="Collapsed" Style="{ThemeResource AccentButtonStyle}" Click="SetupSaveVerifyBtn_Click" />
+              <Button x:Name="SetupGoStep2Btn" Grid.Column="3" Content="下一步：在线下载 →" Style="{ThemeResource AccentButtonStyle}" Click="SetupGoStep2Btn_Click" />
+            </Grid>
+          </StackPanel>
+
+          <!-- ==================== STEP 2: Latency-Based Mirror Selection & Parallel Download ==================== -->
+          <StackPanel x:Name="SetupStep2Panel" Spacing="16" Visibility="Collapsed">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <TextBlock x:Name="SetupStep2TargetSummary" Grid.Column="0" Text="" FontSize="13" Opacity="0.78" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+              <Button x:Name="SetupProbeBtn" Grid.Column="1" Content="重新测速" Click="SetupProbeBtn_Click" />
+            </Grid>
+
+            <!-- Mirror Selection Card (auto-selected by measured latency) -->
+            <Border CornerRadius="8" Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+              <StackPanel Spacing="12">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock Grid.Column="0" Text="下载线路（自动测速选最快）" FontSize="15" FontWeight="SemiBold" />
+                  <TextBlock x:Name="SetupProbeStatusText" Grid.Column="1" Text="等待测速..." FontSize="12" VerticalAlignment="Center" />
+                </Grid>
+
+                <!-- Model Mirror Row -->
+                <Grid ColumnSpacing="8">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="84" />
+                    <ColumnDefinition Width="230" />
+                    <ColumnDefinition Width="*" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock Grid.Column="0" Text="模型下载源" FontSize="13" VerticalAlignment="Center" Opacity="0.86" />
+                  <ComboBox x:Name="SetupMirrorCombo" Grid.Column="1" SelectedIndex="0" SelectionChanged="SetupMirrorCombo_SelectionChanged" HorizontalAlignment="Stretch">
+                    <ComboBoxItem x:Name="MirrorItemMs" Content="ModelScope (测速中...)" Tag="ms" />
+                    <ComboBoxItem x:Name="MirrorItemHfm" Content="HF-Mirror (测速中...)" Tag="hfm" />
+                    <ComboBoxItem x:Name="MirrorItemHf" Content="Hugging Face (测速中...)" Tag="hf" />
+                    <ComboBoxItem Content="自定义清单 URL" Tag="custom" />
+                  </ComboBox>
+                  <TextBox x:Name="SetupManifestUrlBox" Grid.Column="2" PlaceholderText="resource_manifest.json 链接" />
+                </Grid>
+
+                <!-- Runtime Mirror Row -->
+                <Grid ColumnSpacing="8">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="84" />
+                    <ColumnDefinition Width="230" />
+                    <ColumnDefinition Width="*" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock Grid.Column="0" Text="运行库源" FontSize="13" VerticalAlignment="Center" Opacity="0.86" />
+                  <ComboBox x:Name="SetupRuntimeMirrorCombo" Grid.Column="1" SelectedIndex="0" HorizontalAlignment="Stretch">
+                    <ComboBoxItem x:Name="RtItemCn" Content="TUNA PyPI (测速中...)" Tag="cn" />
+                    <ComboBoxItem x:Name="RtItemGlobal" Content="PyPI Official (测速中...)" Tag="global" />
+                  </ComboBox>
+                  <TextBlock Grid.Column="2" Text="并行拉取 ORT 1.19.2 GPU + CUDA 12 / cuDNN 9 全部 DLL（支持断点续传）" FontSize="12" Opacity="0.65" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <!-- Parallel Download Progress Card -->
+            <Border CornerRadius="8" Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+              <StackPanel Spacing="10">
+                <TextBlock Text="全量并行下载进度" FontSize="15" FontWeight="SemiBold" />
+                <ProgressBar x:Name="SetupDownloadProgress" Minimum="0" Maximum="100" Value="0" />
+                <TextBlock x:Name="SetupDownloadStatus" Text="准备就绪：将并行下载所有缺失的模型包与 CUDA 运行库，并自动进行 SHA-256 校验与解压。" FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+
+            <!-- Step 2 Bottom Action Bar -->
+            <Grid Padding="4,6,4,0" ColumnSpacing="10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <Button x:Name="SetupPrevStepBtn" Grid.Column="0" Content="← 上一步：修改目录" Click="SetupPrevStepBtn_Click" />
+              <Button x:Name="SetupCancelDownloadBtn" Grid.Column="2" Content="取消下载" Visibility="Collapsed" Click="SetupCancelDownloadBtn_Click" />
+              <Button x:Name="SetupDownloadBtn" Grid.Column="3" Content="开始并行下载" Style="{ThemeResource AccentButtonStyle}" Click="SetupDownloadBtn_Click" />
+              <Button x:Name="SetupFinishBtn" Grid.Column="4" Content="完成并进入主界面" Visibility="Collapsed" Style="{ThemeResource AccentButtonStyle}" Click="SetupSaveVerifyBtn_Click" />
+            </Grid>
+          </StackPanel>
 
         </StackPanel>
       </Grid>

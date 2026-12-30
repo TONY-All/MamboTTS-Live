@@ -163,6 +163,7 @@ public sealed partial class MainWindow : Window
         if (show)
         {
             AppTitleBar.Subtitle = "首次环境配置";
+            ShowSetupStep(1);
         }
         else
         {
@@ -171,51 +172,213 @@ public sealed partial class MainWindow : Window
     }
 
     private CancellationTokenSource? _downloadCts;
+    private bool _isUpdatingSetupBox;
+
+    private void ShowSetupStep(int step)
+    {
+        bool isStep1 = step == 1;
+        SetupStep1Panel.Visibility = isStep1 ? Visibility.Visible : Visibility.Collapsed;
+        SetupStep2Panel.Visibility = isStep1 ? Visibility.Collapsed : Visibility.Visible;
+        SetupPageHeading.Text = isStep1 ? "1 · 选择资源目录" : "2 · 在线并行下载";
+
+        var accentBrush = (Brush)Microsoft.UI.Xaml.Application.Current.Resources["AccentFillColorDefaultBrush"];
+        var cardBrush = (Brush)Microsoft.UI.Xaml.Application.Current.Resources["CardBackgroundFillColorDefaultBrush"];
+        var textOnAccent = (Brush)Microsoft.UI.Xaml.Application.Current.Resources["TextOnAccentFillColorPrimaryBrush"];
+        var textNormal = (Brush)Microsoft.UI.Xaml.Application.Current.Resources["TextFillColorPrimaryBrush"];
+
+        SetupStep1Pill.Background = isStep1 ? accentBrush : cardBrush;
+        SetupStep1PillText.Foreground = isStep1 ? textOnAccent : textNormal;
+        SetupStep1PillText.Opacity = isStep1 ? 1.0 : 0.72;
+
+        SetupStep2Pill.Background = isStep1 ? cardBrush : accentBrush;
+        SetupStep2PillText.Foreground = isStep1 ? textNormal : textOnAccent;
+        SetupStep2PillText.Opacity = isStep1 ? 0.72 : 1.0;
+
+        if (!isStep1)
+        {
+            string rootDir = GetEffectiveResourceRoot();
+            SetupStep2TargetSummary.Text = $"目标资源目录：{rootDir}（模型 → models\\，运行库 → runtime\\）";
+            SetupFinishBtn.Visibility = _resCheck.IsReady ? Visibility.Visible : Visibility.Collapsed;
+            _ = RunMirrorLatencyProbeAsync();
+        }
+    }
+
+    private string GetEffectiveResourceRoot()
+    {
+        var txt = SetupResourceRootBox?.Text?.Trim();
+        return string.IsNullOrWhiteSpace(txt) ? AppPaths.ResolveResourceRootDir(_settings) : txt;
+    }
+
+    private (string ModelDir, string RuntimeDir) DeriveDirsFromResourceRoot(string rootDir) =>
+        (Path.Combine(rootDir, "models", "voices", "manbo"), Path.Combine(rootDir, "runtime"));
 
     private void RefreshSetupWizardUi(bool autoShowIfMissing = true)
     {
-        SetupModelDirBox.Text = string.IsNullOrWhiteSpace(_settings.ModelPackDir) ? _resCheck.ResolvedModelDir : _settings.ModelPackDir;
-        SetupRuntimeDirBox.Text = string.IsNullOrWhiteSpace(_settings.RuntimeDir)
-            ? (string.IsNullOrEmpty(_resCheck.ResolvedOrtDllPath) ? AppPaths.DefaultRuntimeDir : Path.GetDirectoryName(_resCheck.ResolvedOrtDllPath) ?? "")
-            : _settings.RuntimeDir;
+        string rootDir = AppPaths.ResolveResourceRootDir(_settings);
+        _isUpdatingSetupBox = true;
+        SetupResourceRootBox.Text = rootDir;
+        _isUpdatingSetupBox = false;
 
         string manifestUrl = string.IsNullOrWhiteSpace(_settings.ResourceManifestUrl)
             ? ResourceDownloaderService.ModelScopeManifestUrl
             : _settings.ResourceManifestUrl;
         SetupManifestUrlBox.Text = manifestUrl;
-        SetupMirrorCombo.SelectedIndex = manifestUrl.Equals(ResourceDownloaderService.ModelScopeManifestUrl, StringComparison.OrdinalIgnoreCase) ? 0
-            : manifestUrl.Equals(ResourceDownloaderService.HfMirrorManifestUrl, StringComparison.OrdinalIgnoreCase) ? 1
-            : manifestUrl.Equals(ResourceDownloaderService.HuggingFaceManifestUrl, StringComparison.OrdinalIgnoreCase) ? 2
-            : 3;
 
-        double freeGb = ResourceDownloaderService.GetAvailableDiskSpaceGb(SetupModelDirBox.Text);
+        EvaluateResourceRootPreview(rootDir);
+
+        if (!_resCheck.IsReady && autoShowIfMissing)
+        {
+            ShowSetupPage(true);
+        }
+    }
+
+    private void EvaluateResourceRootPreview(string rootDir)
+    {
+        var (modelDir, runtimeDir) = DeriveDirsFromResourceRoot(rootDir);
+        SetupDerivedModelPathText.Text = modelDir;
+        SetupDerivedRuntimePathText.Text = runtimeDir;
+
+        double freeGb = ResourceDownloaderService.GetAvailableDiskSpaceGb(rootDir);
         SetupDiskInfoText.Text = freeGb >= 0 ? $"目标盘可用 {freeGb:F1} GB" : "";
+
+        var probeSettings = new AppSettings { ModelPackDir = modelDir, RuntimeDir = runtimeDir };
+        var check = AppPaths.ValidateResources(probeSettings);
+        _resCheck = check;
 
         var okBrush = new SolidColorBrush(Color.FromArgb(255, 76, 195, 138));
         var warnBrush = new SolidColorBrush(Color.FromArgb(255, 248, 113, 113));
 
-        SetupModelStatusText.Text = _resCheck.ModelPackReady ? "✓ 已就绪" : "✗ 缺失模型文件";
-        SetupModelStatusText.Foreground = _resCheck.ModelPackReady ? okBrush : warnBrush;
-        SetupModelStatusText.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        SetupModelStatusText.Text = check.ModelPackReady ? "✓ 已就绪" : "✗ 缺失模型文件";
+        SetupModelStatusText.Foreground = check.ModelPackReady ? okBrush : warnBrush;
 
-        SetupRuntimeStatusText.Text = _resCheck.RuntimeReady ? "✓ 已就绪" : "✗ 未检测到 onnxruntime.dll";
-        SetupRuntimeStatusText.Foreground = _resCheck.RuntimeReady ? okBrush : warnBrush;
-        SetupRuntimeStatusText.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        SetupRuntimeStatusText.Text = check.RuntimeReady ? "✓ 已就绪" : "✗ 未检测到 onnxruntime.dll";
+        SetupRuntimeStatusText.Foreground = check.RuntimeReady ? okBrush : warnBrush;
 
-        if (!_resCheck.IsReady)
+        if (!check.IsReady)
         {
-            SetupMissingText.Text = "检测到资源未就绪：" + string.Join("；", _resCheck.MissingItems);
+            SetupMissingText.Text = "检测到资源未就绪：" + string.Join("；", check.MissingItems);
             SetupMissingText.Foreground = warnBrush;
             SetupBackBtn.Visibility = Visibility.Collapsed;
-            SetupSaveBtn.Content = "保存路径并重新检测";
-            if (autoShowIfMissing) ShowSetupPage(true);
+            SetupStep1SaveBtn.Visibility = Visibility.Collapsed;
+            SetupGoStep2Btn.Style = (Style)Microsoft.UI.Xaml.Application.Current.Resources["AccentButtonStyle"];
         }
         else
         {
             SetupMissingText.Text = "✓ 模型包与 CUDA 运行库均已就绪，可直接进入主界面。";
             SetupMissingText.Foreground = okBrush;
             SetupBackBtn.Visibility = Visibility.Visible;
-            SetupSaveBtn.Content = "保存并进入主界面";
+            SetupStep1SaveBtn.Visibility = Visibility.Visible;
+            SetupGoStep2Btn.Style = (Style)Microsoft.UI.Xaml.Application.Current.Resources["DefaultButtonStyle"];
+        }
+    }
+
+    private void SetupResourceRootBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_isUpdatingSetupBox) return;
+        var rootDir = SetupResourceRootBox.Text.Trim();
+        if (!string.IsNullOrEmpty(rootDir))
+        {
+            EvaluateResourceRootPreview(rootDir);
+        }
+    }
+
+    private async void BrowseResourceRootBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var path = await PickFolderAsync();
+        if (!string.IsNullOrEmpty(path))
+        {
+            SetupResourceRootBox.Text = path;
+        }
+    }
+
+    private void SetupGoStep2Btn_Click(object sender, RoutedEventArgs e)
+    {
+        string rootDir = GetEffectiveResourceRoot();
+        var (modelDir, rtDir) = DeriveDirsFromResourceRoot(rootDir);
+        _settings.ModelPackDir = modelDir;
+        _settings.RuntimeDir = rtDir;
+        _settingsStore.Save(_settings);
+        EvaluateResourceRootPreview(rootDir);
+        ShowSetupStep(2);
+    }
+
+    private void SetupPrevStepBtn_Click(object sender, RoutedEventArgs e)
+    {
+        ShowSetupStep(1);
+    }
+
+    private void SetupProbeBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _ = RunMirrorLatencyProbeAsync();
+    }
+
+    private async Task RunMirrorLatencyProbeAsync()
+    {
+        var infoBrush = new SolidColorBrush(Color.FromArgb(255, 96, 178, 255));
+        var okBrush = new SolidColorBrush(Color.FromArgb(255, 76, 195, 138));
+        var warnBrush = new SolidColorBrush(Color.FromArgb(255, 245, 158, 11));
+
+        SetupProbeBtn.IsEnabled = false;
+        SetupProbeStatusText.Foreground = infoBrush;
+        SetupProbeStatusText.Text = "正在并发检测各线路延迟...";
+
+        try
+        {
+            var modelTask = ResourceDownloaderService.ProbeModelMirrorsAsync();
+            var rtTask = ResourceDownloaderService.ProbeRuntimeMirrorsAsync();
+            await Task.WhenAll(modelTask, rtTask);
+            var modelRes = modelTask.Result;
+            var rtRes = rtTask.Result;
+
+            static string Fmt(MirrorProbeResult r) => r.Reachable ? $"{r.Label} ({r.LatencyMs} ms)" : $"{r.Label} (超时)";
+            foreach (var r in modelRes)
+            {
+                if (r.Id == "ms") MirrorItemMs.Content = Fmt(r);
+                else if (r.Id == "hfm") MirrorItemHfm.Content = Fmt(r);
+                else if (r.Id == "hf") MirrorItemHf.Content = Fmt(r);
+            }
+            foreach (var r in rtRes)
+            {
+                if (r.Id == "cn") RtItemCn.Content = Fmt(r);
+                else if (r.Id == "global") RtItemGlobal.Content = Fmt(r);
+            }
+
+            var bestModel = modelRes.Where(r => r.Reachable).OrderBy(r => r.LatencyMs).FirstOrDefault();
+            var bestRt = rtRes.Where(r => r.Reachable).OrderBy(r => r.LatencyMs).FirstOrDefault();
+
+            if (bestModel != null)
+            {
+                int mIdx = bestModel.Id == "ms" ? 0 : bestModel.Id == "hfm" ? 1 : 2;
+                SetupMirrorCombo.SelectedIndex = -1;
+                SetupMirrorCombo.SelectedIndex = mIdx;
+                SetupManifestUrlBox.Text = bestModel.Url;
+            }
+            if (bestRt != null)
+            {
+                int rIdx = bestRt.Id == "cn" ? 0 : 1;
+                SetupRuntimeMirrorCombo.SelectedIndex = -1;
+                SetupRuntimeMirrorCombo.SelectedIndex = rIdx;
+            }
+
+            if (bestModel != null && bestRt != null)
+            {
+                SetupProbeStatusText.Foreground = okBrush;
+                SetupProbeStatusText.Text = $"✓ 已自动优选：{bestModel.Label} ({bestModel.LatencyMs} ms) + {bestRt.Label} ({bestRt.LatencyMs} ms)";
+            }
+            else
+            {
+                SetupProbeStatusText.Foreground = warnBrush;
+                SetupProbeStatusText.Text = "部分线路测速超时，可手动切换源或重试";
+            }
+        }
+        catch (Exception ex)
+        {
+            SetupProbeStatusText.Foreground = warnBrush;
+            SetupProbeStatusText.Text = $"测速异常：{ex.Message}";
+        }
+        finally
+        {
+            SetupProbeBtn.IsEnabled = true;
         }
     }
 
@@ -233,7 +396,8 @@ public sealed partial class MainWindow : Window
     private void SetupCancelDownloadBtn_Click(object sender, RoutedEventArgs e)
     {
         _downloadCts?.Cancel();
-        SetupDownloadStatus.Text = "正在取消下载（已保留 .part 断点缓存，下次可继续下载）...";
+        SetupDownloadStatus.Foreground = new SolidColorBrush(Color.FromArgb(255, 245, 158, 11));
+        SetupDownloadStatus.Text = "正在取消下载（已保留 .part/.seg 断点缓存，下次可继续下载）...";
     }
 
     private void OpenSetupWizardBtn_Click(object sender, RoutedEventArgs e)
@@ -246,18 +410,6 @@ public sealed partial class MainWindow : Window
     private void SetupBackBtn_Click(object sender, RoutedEventArgs e)
     {
         ShowSetupPage(false);
-    }
-
-    private async void BrowseModelDirBtn_Click(object sender, RoutedEventArgs e)
-    {
-        var path = await PickFolderAsync();
-        if (!string.IsNullOrEmpty(path)) SetupModelDirBox.Text = path;
-    }
-
-    private async void BrowseRuntimeDirBtn_Click(object sender, RoutedEventArgs e)
-    {
-        var path = await PickFolderAsync();
-        if (!string.IsNullOrEmpty(path)) SetupRuntimeDirBox.Text = path;
     }
 
     private async Task<string?> PickFolderAsync()
@@ -276,8 +428,8 @@ public sealed partial class MainWindow : Window
             : SetupManifestUrlBox.Text.Trim();
         SetupManifestUrlBox.Text = url;
 
-        string modelDir = string.IsNullOrWhiteSpace(SetupModelDirBox.Text) ? AppPaths.DefaultModelsDir : SetupModelDirBox.Text.Trim();
-        string rtDir = string.IsNullOrWhiteSpace(SetupRuntimeDirBox.Text) ? AppPaths.DefaultRuntimeDir : SetupRuntimeDirBox.Text.Trim();
+        string rootDir = GetEffectiveResourceRoot();
+        var (modelDir, rtDir) = DeriveDirsFromResourceRoot(rootDir);
 
         _settings.ModelPackDir = modelDir;
         _settings.RuntimeDir = rtDir;
@@ -287,29 +439,28 @@ public sealed partial class MainWindow : Window
 
         bool needModel = !_resCheck.ModelPackReady;
         bool needRuntime = !_resCheck.RuntimeReady;
+        var okBrush = new SolidColorBrush(Color.FromArgb(255, 76, 195, 138));
+        var errBrush = new SolidColorBrush(Color.FromArgb(255, 248, 113, 113));
+        var infoBrush = new SolidColorBrush(Color.FromArgb(255, 96, 178, 255));
+
         if (!needModel && !needRuntime)
         {
-            SetupDownloadStatus.Text = "✓ 本机模型包与运行库均已就绪，无需重复下载。";
-            SetupDownloadStatus.Visibility = Visibility.Visible;
-            RefreshSetupWizardUi(autoShowIfMissing: false);
+            SetupDownloadStatus.Foreground = okBrush;
+            SetupDownloadStatus.Text = "✓ 目标资源目录的模型包与运行库均已就绪，无需重复下载。";
+            SetupFinishBtn.Visibility = Visibility.Visible;
             return;
         }
 
         _downloadCts?.Dispose();
         _downloadCts = new CancellationTokenSource();
         SetupDownloadBtn.IsEnabled = false;
+        SetupPrevStepBtn.IsEnabled = false;
         SetupCancelDownloadBtn.Visibility = Visibility.Visible;
-        SetupDownloadProgress.Visibility = Visibility.Visible;
-        SetupDownloadStatus.Visibility = Visibility.Visible;
+        SetupDownloadStatus.Foreground = infoBrush;
 
         var rtMode = (SetupRuntimeMirrorCombo.SelectedItem is ComboBoxItem rtItem && rtItem.Tag as string == "global")
             ? RuntimeMirrorMode.GlobalPyPiFirst
             : RuntimeMirrorMode.ChinaTunaFirst;
-
-        var okBrush = new SolidColorBrush(Color.FromArgb(255, 76, 195, 138));
-        var errBrush = new SolidColorBrush(Color.FromArgb(255, 248, 113, 113));
-        var infoBrush = new SolidColorBrush(Color.FromArgb(255, 96, 178, 255));
-        SetupDownloadStatus.Foreground = infoBrush;
 
         var prog = new Progress<DownloadProgress>(p =>
         {
@@ -318,20 +469,19 @@ public sealed partial class MainWindow : Window
         });
         try
         {
-            await ResourceDownloaderService.DownloadFromManifestAsync(url, modelDir, rtDir, needModel, needRuntime, prog, _downloadCts.Token, rtMode);
-            SetupModelDirBox.Text = modelDir;
-            SetupRuntimeDirBox.Text = rtDir;
-            _resCheck = AppPaths.ValidateResources(_settings);
-            RefreshSetupWizardUi(autoShowIfMissing: false);
+            await ResourceDownloaderService.DownloadAllNeededInParallelAsync(
+                url, modelDir, rtDir, needModel, needRuntime, rtMode, prog, _downloadCts.Token);
+            EvaluateResourceRootPreview(rootDir);
             SetupDownloadStatus.Foreground = _resCheck.IsReady ? okBrush : errBrush;
             SetupDownloadStatus.Text = _resCheck.IsReady
-                ? "✓ 下载、SHA-256 校验与解压全部完成！点击「保存并进入主界面」即可开始使用。"
-                : "下载已完成，但仍有文件缺失，请点击「保存路径并重新检测」。";
+                ? "✓ 全部资源并行下载、SHA-256 校验与解压完成！点击「完成并进入主界面」即可开始使用。"
+                : "下载已完成，但仍有文件缺失，请返回上一步检查目录。";
+            SetupFinishBtn.Visibility = _resCheck.IsReady ? Visibility.Visible : Visibility.Collapsed;
         }
         catch (OperationCanceledException)
         {
             SetupDownloadStatus.Foreground = new SolidColorBrush(Color.FromArgb(255, 245, 158, 11));
-            SetupDownloadStatus.Text = "已取消下载（已保留 .part 断点缓存，下次点击可续传）。";
+            SetupDownloadStatus.Text = "已取消下载（已保留 .part/.seg 断点缓存，下次点击可续传）。";
         }
         catch (Exception ex)
         {
@@ -341,18 +491,20 @@ public sealed partial class MainWindow : Window
         finally
         {
             SetupDownloadBtn.IsEnabled = true;
+            SetupPrevStepBtn.IsEnabled = true;
             SetupCancelDownloadBtn.Visibility = Visibility.Collapsed;
         }
     }
 
     private void SetupSaveVerifyBtn_Click(object sender, RoutedEventArgs e)
     {
-        _settings.ModelPackDir = SetupModelDirBox.Text.Trim();
-        _settings.RuntimeDir = SetupRuntimeDirBox.Text.Trim();
+        string rootDir = GetEffectiveResourceRoot();
+        var (modelDir, rtDir) = DeriveDirsFromResourceRoot(rootDir);
+        _settings.ModelPackDir = modelDir;
+        _settings.RuntimeDir = rtDir;
         _settings.ResourceManifestUrl = SetupManifestUrlBox.Text.Trim();
         _settingsStore.Save(_settings);
-        _resCheck = AppPaths.ValidateResources(_settings);
-        RefreshSetupWizardUi(autoShowIfMissing: false);
+        EvaluateResourceRootPreview(rootDir);
         if (_resCheck.IsReady)
         {
             ShowSetupPage(false);
@@ -360,7 +512,7 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            ShowToast("仍有资源缺失，请检查所选目录。", true);
+            ShowToast("仍有资源缺失，请先完成在线下载或选择包含资源的目录。", true);
         }
     }
 

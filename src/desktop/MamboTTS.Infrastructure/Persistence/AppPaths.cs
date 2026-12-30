@@ -54,13 +54,34 @@ public static class AppPaths
     public static string SettingsPath => Path.Combine(DataRootDir, "settings.json");
     public static string DatabasePath => Path.Combine(DataRootDir, "mambo_live.db");
 
-    public static string DefaultModelsDir => PortableRootDir != null
-        ? Path.Combine(PortableRootDir, "models", "voices", "manbo")
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MamboTTS-Live", "models", "voices", "manbo");
+    public static string DefaultResourceRootDir => PortableRootDir
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MamboTTS-Live");
 
-    public static string DefaultRuntimeDir => PortableRootDir != null
-        ? Path.Combine(PortableRootDir, "runtime")
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MamboTTS-Live", "runtime");
+    public static string DefaultModelsDir => Path.Combine(DefaultResourceRootDir, "models", "voices", "manbo");
+
+    public static string DefaultRuntimeDir => Path.Combine(DefaultResourceRootDir, "runtime");
+
+    public static string ResolveResourceRootDir(AppSettings settings)
+    {
+        if (!string.IsNullOrWhiteSpace(settings.RuntimeDir))
+        {
+            var rt = Path.GetFullPath(settings.RuntimeDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            var parent = Directory.GetParent(rt);
+            if (parent != null && Path.GetFileName(rt).Equals("runtime", StringComparison.OrdinalIgnoreCase))
+                return parent.FullName;
+        }
+        if (!string.IsNullOrWhiteSpace(settings.ModelPackDir))
+        {
+            var m = Path.GetFullPath(settings.ModelPackDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            var p1 = Directory.GetParent(m);
+            var p2 = p1 != null ? Directory.GetParent(p1.FullName) : null;
+            var p3 = p2 != null ? Directory.GetParent(p2.FullName) : null;
+            if (p1 != null && p1.Name.Equals("voices", StringComparison.OrdinalIgnoreCase) &&
+                p2 != null && p2.Name.Equals("models", StringComparison.OrdinalIgnoreCase) && p3 != null)
+                return p3.FullName;
+        }
+        return DefaultResourceRootDir;
+    }
 
     public static ResourceValidationResult ValidateResources(AppSettings settings)
     {
